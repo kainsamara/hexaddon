@@ -115,7 +115,20 @@ jobs:
     # when the version is new
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.release_exists == 'false'
     runs-on: ubuntu-latest
+    env:
+      # gh resolves its target repo through git when GH_REPO is unset; with
+      # GH_REPO it never needs git at all. Belt and braces with the checkout
+      # below: either one alone fixes "fatal: not a git repository".
+      GH_REPO: ${{ github.repository }}
     steps:
+      # this job builds nothing, but gh shells out to git to find the repo -
+      # without a .git the publish step died. Checkout is cheap insurance
+      # next to GH_REPO above. Must stay above download-artifact: checkout's
+      # clean (git clean -ffdx) would wipe the gitignored dist/.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Fetch the binaries CI built
         uses: actions/download-artifact@v4
         with:
