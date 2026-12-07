@@ -6,11 +6,13 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <atomic>
+#include <esp_ota_ops.h>
+#include <esp_partition.h>
 
 #include "settings.h"  // FW_VERSION
 
 // Release feed of this project (keep in sync with the git remote / CI).
-// The tag is "v<FW_VERSION>" (see release.yml), the asset "firmware.bin"
+// The tag is "v<FW_VERSION>" (see ci.yml), the asset "firmware.bin"
 // is the OTA image (same file the web flasher uses).
 #define GH_RELEASE_API "https://api.github.com/repos/kainsamara/hexaddon/releases/latest"
 #define REBOOT_DELAY_MS 4000UL   // let the UI pick up the final status
@@ -53,6 +55,66 @@ bool otaNewerThan(const String &latest) {
     if (la[i] != cu[i]) return la[i] > cu[i];
   }
   return false;
+}
+
+// ---------------- bootloader rollback ------------------------------------
+
+// how long an image must stay up before it is trusted: long enough to cover
+// boot, Wi-Fi association, the first page load and the release check
+#define ROLLBACK_CONFIRM_MS 60000UL
+
+#ifdef CONFIG_APP_ROLLBACK_ENABLE
+// Weak hooks of the core (esp32-hal-misc.c). Telling the core to verify
+// "later" is what keeps initArduino() from marking the image valid before
+// setup() has even run; the marking moves to otaRollbackTick() below.
+extern "C" bool verifyRollbackLater() { return true; }
+#endif
+
+static void rollbackConfirm() {
+#ifdef CONFIG_APP_ROLLBACK_ENABLE
+  const esp_partition_t *running = esp_ota_get_running_partition();
+  esp_ota_img_states_t state;
+  if (esp_ota_get_state_partition(running, &state) != ESP_OK) return;
+  if (state != ESP_OTA_IMG_PENDING_VERIFY) return;  // not a fresh OTA image
+  // mark_app_valid() stamps the ACTIVE otadata entry, whatever image it
+  // names. Once a newer image is staged (Update.end(true) switched otadata
+  // to it) that entry is the NEW one, and a confirm here would cancel ITS
+  // rollback instead of ours - so a staged newer image is left alone
+  const esp_partition_t *boot = esp_ota_get_boot_partition();
+  if (!boot || boot->address != running->address) return;
+  if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK)
+    Serial.println("[ota] image confirmed, rollback cancelled");
+#endif
+}
+
+void otaRollbackTick() {
+#ifdef CONFIG_APP_ROLLBACK_ENABLE
+  // one lookup, once: the state lives in the otadata flash copy
+  static bool done = false;
+  if (done || millis() < ROLLBACK_CONFIRM_MS) return;
+  done = true;
+  rollbackConfirm();
+#endif
+}
+
+void otaRollbackConfirm() { rollbackConfirm(); }
+
+bool otaOnProbation(uint32_t &inSec) {
+  inSec = 0;
+#ifdef CONFIG_APP_ROLLBACK_ENABLE
+  esp_ota_img_states_t state;
+  if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) != ESP_OK) return false;
+  if (state != ESP_OTA_IMG_PENDING_VERIFY) return false;
+  const uint32_t up = millis();
+  if (up >= ROLLBACK_CONFIRM_MS) {  // the window is over, the tick just has not run yet
+    rollbackConfirm();
+    return false;
+  }
+  inSec = (ROLLBACK_CONFIRM_MS - up + 999) / 1000;  // rounded up: never "retry in 0 s"
+  return true;
+#else
+  return false;
+#endif
 }
 
 // ---------------- release check (background) ----------------
@@ -249,7 +311,7 @@ bool otaStart(String &err) {
     err = "update is starting";
     return false;
   }
-  if (Update.isRunning()) {  // a multipart /api/update upload is in flight
+  if (Update.isRunning()) {  // a /api/update upload is in flight
     err = "firmware upload in progress";
     return false;
   }
@@ -260,7 +322,14 @@ bool otaStart(String &err) {
       return false;
     }
   }
-  // reserve Update.h before the task exists: a multipart upload starting in
+  // a fresh image is on probation: refuse here, in words - the alternative is
+  // the IDF refusing Update.begin() half-way into the GitHub download
+  uint32_t left;
+  if (otaOnProbation(left)) {
+    err = String(F("the device is still verifying the current firmware, retry in ")) + (unsigned)left + F(" s");
+    return false;
+  }
+  // reserve Update.h before the task exists: a browser upload starting in
   // this gap would write to the same slot from another context
   dlActive.store(true, std::memory_order_release);
   if (xTaskCreate(downloadTask, "otaDl", 16384, nullptr, 5, nullptr) != pdPASS) {

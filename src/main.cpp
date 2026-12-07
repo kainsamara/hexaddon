@@ -10,6 +10,7 @@
 #include "display.h"
 #include "net.h"
 #include "mqtt.h"
+#include "ota.h"
 #include "scheduler.h"
 #include "sensor.h"
 #include "settings.h"
@@ -19,6 +20,19 @@
 //   RESET  - wipe the whole NVS partition (settings, Wi-Fi, images, records)
 //            and reboot into a factory-fresh portal
 //   REBOOT - just restart
+static const char *resetReasonName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";   // cable plugged in
+    case ESP_RST_SW:        return "SW";        // ESP.restart() (ours)
+    case ESP_RST_PANIC:     return "PANIC";     // crash — need the backtrace!
+    case ESP_RST_INT_WDT:   return "INT_WDT";
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";
+    case ESP_RST_WDT:       return "RTC_WDT";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";  // PSU sag — check the 5V rail
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    default:                return "?";
+  }
+}
 static void serialCmd() {
   static String buf;
   while (Serial.available()) {
@@ -32,9 +46,13 @@ static void serialCmd() {
     buf.toUpperCase();
     if (buf == "RESET") {
       Serial.println(F("[cmd] erasing NVS..."));
+      // a deferred MQTT save (a slider moved < 2 s ago) must not land after
+      // the wipe and write the old settings into the fresh NVS
+      mqttCancelSave();
       nvs_flash_erase();  // every namespace: hexaddon, phy calibration, etc
       nvs_flash_init();
       Serial.println(F("[cmd] NVS erased, rebooting"));
+      otaRollbackConfirm();  // an operator asked for this restart: not a crash
       delay(300);
       ESP.restart();
     } else if (buf.startsWith("TXPWR")) {
@@ -63,7 +81,9 @@ static void serialCmd() {
       }
     } else if (buf == "REBOOT") {
       Serial.println(F("[cmd] rebooting"));
-      sensorHistFlush();  // keep the chart across this reboot
+      otaRollbackConfirm();  // asked for, not crashed: keep a fresh image
+      sensorHistFlush();     // keep the chart across this reboot
+      mqttFlushSave();       // and what a slider set in the last seconds
       delay(300);
       ESP.restart();
     } else {
@@ -82,7 +102,8 @@ void setup() {
   esp_log_level_set("*", ESP_LOG_NONE);
   Serial.printf("\n=== HEXADDON v%s ===\n", FW_VERSION);
   Serial.printf("[boot] build: %s\n", buildStamp().c_str());
-  Serial.printf("[boot] reset_reason=%d\n", (int)esp_reset_reason());
+  Serial.printf("[boot] reset_reason=%d (%s)\n", (int)esp_reset_reason(),
+                resetReasonName(esp_reset_reason()));
 
   settings.load();
   settings.applyPins();
@@ -110,10 +131,20 @@ void setup() {
   Serial.printf("[boot] panels=%d leds=%d anim=%d wifi=%s\n", settings.panels,
                 settings.ledCount(), settings.anim,
                 settings.wifiConfigured ? settings.wifiSsid.c_str() : "(portal)");
+
+  // A hung loop must not be a brick. The task watchdog of this core (5 s,
+  // panic -> reset) now watches the loop task: every loop() iteration has
+  // to return, so a driver stuck in a loop or a deadlock becomes a reboot —
+  // and, right after an OTA, a rollback (ota.cpp) — instead of a device that
+  // answers pings and nothing else. Enabled LAST in setup(): the boot
+  // sequence has its own legitimate delays. The one blocking writer that can
+  // outlive 5 s (web.cpp writeAll) feeds the watchdog itself.
+  enableLoopWDT();
 }
 
 void loop() {
   serialCmd();
+  otaRollbackTick();  // a freshly flashed image is trusted once it lived a minute
   netLoop();
   mqttLoop();
   webLoop();

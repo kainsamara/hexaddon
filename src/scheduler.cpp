@@ -48,9 +48,19 @@ static void applyAction(uint8_t target, bool on, const char *why) {
 
 void schedulerLoop() {
   time_t now = time(nullptr);
-  if (now < 1700000000L) return;  // clock not synced yet
+  if (now < TIME_SYNCED_AFTER) return;  // clock not synced yet
   struct tm tv;
   localtime_r(&now, &tv);
+
+  // Any edit of the rule set disarms the one-shot timers (see schedHash) —
+  // and it must happen BEFORE they are serviced: a deadline that passed while
+  // the list was being edited belongs to a rule that no longer exists.
+  static uint32_t lastHash = 0;
+  uint32_t h = schedHash();
+  if (h != lastHash) {
+    lastHash = h;
+    for (int i = 0; i < MAX_SCHED_RULES; i++) timers[i].active = false;
+  }
 
   // one-shot duration timers (wrap-safe signed compare)
   uint32_t ms = millis();
@@ -59,14 +69,6 @@ void schedulerLoop() {
       timers[i].active = false;
       applyAction(timers[i].target, timers[i].turnOn, "timer");
     }
-  }
-
-  // any edit of the rule set disarms the one-shot timers (see schedHash)
-  static uint32_t lastHash = 0;
-  uint32_t h = schedHash();
-  if (h != lastHash) {
-    lastHash = h;
-    for (int i = 0; i < MAX_SCHED_RULES; i++) timers[i].active = false;
   }
 
   // fire each rule once per matching minute; tm_wday: 0=Sun..6=Sat
@@ -82,8 +84,10 @@ void schedulerLoop() {
 
   for (int i = 0; i < MAX_SCHED_RULES; i++) {
     const SchedRule &r = settings.sched[i];
-    if (!r.on) continue;
-    if (!(r.days & dayBit)) continue;
+    // a free slot is not a rule: its defaults (19:00, every day) used to
+    // fire as "turn the backlight on" daily on every device without rules
+    if (!r.used || !r.on) continue;
+    if (!(r.days & dayBit)) continue;  // days == 0: no day selected, never fires
     if (r.hour != tv.tm_hour || r.minute != tv.tm_min) continue;
 
     applyAction(r.target, r.enable, "schedule");

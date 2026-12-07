@@ -10,8 +10,9 @@
 
 Import("env")
 
-import gzip
 import os
+import struct
+import zlib
 
 # SCons scripts have no __file__; PlatformIO always provides PROJECT_DIR
 ROOT = env.get("PROJECT_DIR") or os.getcwd()
@@ -35,7 +36,21 @@ def write_if_changed(path, content):
 
 with open(SRC, "rb") as f:
     raw = f.read()
-gz = gzip.compress(raw, 9)
+# The gzip container is written by hand, so nothing in it depends on the
+# machine or the moment of the build: MTIME = 0, XFL = 2 (best compression),
+# OS = 255 (unknown) - the fields CPython's gzip writes, minus the clock.
+# (The deflate data is whatever the installed zlib produces; one zlib
+# version always gives the same bytes.) With gzip.compress()'s default (the
+# CURRENT time) the header changed on every build: src/index_html.h was
+# rewritten each time, web.cpp recompiled for nothing, the file sat modified
+# in git and the page's ETag moved.
+# gzip.compress(..., mtime=0) is not used either: it delegates to zlib, whose
+# OS byte depends on the platform the interpreter was built for.
+gz = b"".join([
+    b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff",  # magic, deflate, no flags, mtime 0, XFL, OS
+    zlib.compress(raw, 9, wbits=-15),             # raw deflate: no zlib header, no adler32
+    struct.pack("<LL", zlib.crc32(raw) & 0xFFFFFFFF, len(raw) & 0xFFFFFFFF),
+])
 
 out = []
 out.append("// AUTO-GENERATED from data/index.html by scripts/embed_index.py - do not edit")

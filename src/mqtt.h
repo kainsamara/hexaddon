@@ -15,3 +15,13 @@ void mqttRestart();
 
 // "online" | "offline" | "off" (disabled) — for /api/status and the UI card
 const char *mqttStateStr();
+
+// Commands that move a CONTINUOUS value (the speed number, the light's
+// brightness and color) only schedule an NVS write: it lands SAVE_QUIET_MS
+// after the last step. The other side of that contract:
+//   mqttFlushSave()  - write it now; every graceful restart path calls it,
+//                      or a reboot inside the quiet window loses the change
+//   mqttCancelSave() - forget it; a factory reset calls it BEFORE wiping
+//                      NVS, or the pending write brings the old settings back
+void mqttFlushSave();
+void mqttCancelSave();

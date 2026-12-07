@@ -1,0 +1,184 @@
+# CI + release in one workflow: every push and pull request is built and the
+# embedded web UI is parsed; the release job DEPENDS on that build and
+# publishes exactly the binaries CI built - a main that does not compile (or
+# ships a page with a syntax error) can never reach a device.
+#
+# Release rule: on main, read FW_VERSION from src/settings.h; if a
+# GitHub release for that exact version does not exist yet (the version was
+# bumped), publish bootloader + partitions + firmware + manifest.json - the
+# same 4 files as scripts/make_webflash.bat. The release is created as a
+# DRAFT first and goes live only after every asset is uploaded. No merged
+# bin (it pads gaps with 0xFF and wipes NVS), no LittleFS part (the web UI
+# lives in firmware.bin).
+#
+# Release tags are "v<FW_VERSION>" - the firmware's online update check
+# (src/ota.cpp) matches them against the releases/latest feed.
+
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write  # only the release job needs it; pull_request events get read anyway
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # never cancel a run on main: it may be in the middle of publishing a release
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      release_exists: ${{ steps.chk.outputs.exists }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      # esprima is the fallback parser for scripts/check_ui.py when the
+      # runner has no node (the hosted images do, a self-hosted one may not)
+      - name: Install PlatformIO
+        run: pip install platformio esprima
+
+      - name: Read FW_VERSION
+        id: ver
+        run: echo "version=$(sed -n 's/^#define FW_VERSION \"\(.*\)\"/\1/p' src/settings.h)" >> "$GITHUB_OUTPUT"
+
+      - name: Was the version bumped?
+        id: chk
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          # exit 0 = the release exists (published or draft); exit 1 with
+          # "not found" in the output = no release yet. ANY other failure
+          # (rate limit, network, permissions) is a real error and must
+          # fail the job - silently treating it as "no release, publish"
+          # could duplicate a release that is already live.
+          set +e
+          out="$(gh release view "v$V" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>&1)"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            if [ "$out" = "true" ]; then
+              echo "Draft v$V left by an unfinished publish - deleting it, this run rebuilds it."
+              gh release delete "v$V" -R "$GITHUB_REPOSITORY" --yes
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+              echo "Rebuilding release v$V."
+            else
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+              echo "Release v$V already exists - FW_VERSION not bumped, nothing to publish."
+            fi
+          elif echo "$out" | grep -qi "not found\|404"; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "New version v$V."
+          else
+            echo "::error::gh release view failed unexpectedly (network? rate limit?)"
+            echo "$out"
+            exit 1
+          fi
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+
+      - name: Check web UI (scripts must parse, every $('id') must exist)
+        run: python scripts/check_ui.py data/index.html
+
+      - name: Build firmware
+        run: pio run
+
+      # the release job publishes THESE files - it never builds on its own
+      - name: Keep the built binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ steps.ver.outputs.version }}
+          path: |
+            .pio/build/esp32c3/bootloader.bin
+            .pio/build/esp32c3/partitions.bin
+            .pio/build/esp32c3/firmware.bin
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    needs: build
+    # never from a pull request, never from a branch other than main, and only
+    # when the version is new
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.build.outputs.release_exists == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch the binaries CI built
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware-${{ needs.build.outputs.version }}
+          path: dist/hexaddon-${{ needs.build.outputs.version }}
+
+      - name: Package (manifest.json for ESP Web Tools)
+        env:
+          V: ${{ needs.build.outputs.version }}
+        run: |
+          OUT="dist/hexaddon-$V"
+          ls -l "$OUT"
+          # offsets are decimal (same as make_webflash.bat): 0x0, 0x8000, 0x10000
+          cat > "$OUT/manifest.json" <<EOF
+          {
+            "schemaVersion": 1,
+            "name": "HEXADDON",
+            "version": "$V",
+            "new_install_prompt_erase": false,
+            "builds": [
+              {
+                "chipFamily": "ESP32-C3",
+                "parts": [
+                  { "path": "bootloader.bin", "offset": 0 },
+                  { "path": "partitions.bin", "offset": 32768 },
+                  { "path": "firmware.bin", "offset": 65536 }
+                ]
+              }
+            ]
+          }
+          EOF
+
+      - name: Create release (draft first)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.build.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          # --target pins the tag to the commit THESE binaries were built from:
+          # without it the tag lands on whatever main's HEAD is by the time
+          # this job runs (a later push may already be there).
+          # DRAFT first: a publish that fails mid-way (an asset upload, the
+          # final edit) must not leave a live release without firmware.bin.
+          # A draft is invisible to releases/latest, and the next run
+          # detects it in the build job and rebuilds it from scratch.
+          gh release create "v$V" \
+            --target "$SHA" \
+            --title "HEXADDON v$V" \
+            --generate-notes \
+            --draft
+
+      - name: Upload assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ needs.build.outputs.version }}
+        run: |
+          # upload every asset, and only then flip the draft live: the
+          # firmware's online update reads releases/latest, which ignores
+          # drafts - a half-uploaded release can never be "latest"
+          gh release upload "v$V" \
+            "dist/hexaddon-$V/bootloader.bin" \
+            "dist/hexaddon-$V/partitions.bin" \
+            "dist/hexaddon-$V/firmware.bin" \
+            "dist/hexaddon-$V/manifest.json" \
+            --clobber
+          gh release edit "v$V" --draft=false

@@ -99,17 +99,24 @@ static void histKeepLoad() {
   int cnt = (int)histBlob[0] | ((int)histBlob[1] << 8);
   if (cnt <= 0 || cnt > HIST_N || (size_t)(2 + cnt * 10) != n) return;
 
-  // pass 1: validate every point, find the newest timestamp
+  // pass 1: judge every point ON ITS OWN. One bad sample (garbage that
+  // slipped past the plausibility filter of an older firmware) drops
+  // ONLY itself, not the whole block - a single stray byte used to erase
+  // the entire saved history. Newest timestamp among the survivors only.
+  static bool ok[HIST_N];
   uint32_t newest = 0;
+  int good = 0;
   for (int i = 0; i < cnt; i++) {
     const uint8_t *e = histBlob + 2 + i * 10;
-    if (get16(e) < -600 || get16(e) > 1050 ||  // temp ×10 °C
-        get16(e + 2) < -1 || get16(e + 2) > 100 ||  // humidity %
-        get16(e + 4) < 3000 || get16(e + 4) > 13000)  // mmHg ×10
-      return;  // corrupt blob: an empty chart beats a garbage one
+    ok[i] = get16(e) >= -600 && get16(e) <= 1050 &&        // temp ×10 °C
+            get16(e + 2) >= -1 && get16(e + 2) <= 100 &&   // humidity %
+            get16(e + 4) >= 3000 && get16(e + 4) <= 13000;  // mmHg ×10
+    if (!ok[i]) continue;
+    good++;
     uint32_t ts = get32(e + 6);
     if (ts > newest) newest = ts;
   }
+  if (!good) return;  // nothing survived: an empty chart beats a garbage one
 
   // pass 2: copy the fresh tail (ts == 0 — an unsynced sample has no
   // place on the real time axis)
@@ -117,6 +124,7 @@ static void histKeepLoad() {
   int k = 0;
   for (int i = 0; i < cnt; i++) {
     const uint8_t *e = histBlob + 2 + i * 10;
+    if (!ok[i]) continue;  // dropped in pass 1, same as ts == 0 below
     uint32_t ts = get32(e + 6);
     if (!ts || newest - ts > window) continue;
     hT[k] = get16(e);
@@ -242,9 +250,11 @@ void sensorLoop() {
     return;
   }
 
-  /* plausibility on raw values: BME/BMP280 ranges, catches garbage on a broken bus */
+  /* plausibility on raw values: BME/BMP280 ranges, catches garbage on a broken bus.
+     Pressure is bounded by the chips' real measuring range 300..1100 hPa -
+     the old 250..1250 let through readings no BMP280/BME280 can produce */
   if (rawT < -45.0f || rawT > 90.0f ||
-      rawP < 250.0f || rawP > 1250.0f ||
+      rawP < 300.0f || rawP > 1100.0f ||
       (useBme && (rawH < -1.0f || rawH > 101.0f))) {
     markAbsent("bad data");
     return;
@@ -259,7 +269,7 @@ void sensorLoop() {
   if (!hAt || now - hAt >= (uint32_t)settings.histStepMin * 60000UL) {
     hAt = now;
     time_t wall = time(nullptr);
-    hTs[hHead] = wall > 1700000000L ? (uint32_t)wall : 0;
+    hTs[hHead] = wall > TIME_SYNCED_AFTER ? (uint32_t)wall : 0;
     hT[hHead] = (int16_t)lroundf(t * 10.0f);
     hH[hHead] = isnan(h) ? -1 : (int16_t)lroundf(h);
     hP[hHead] = (int16_t)lroundf(p * 10.0f);

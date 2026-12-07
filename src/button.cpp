@@ -1,6 +1,8 @@
 #include "button.h"
 
 #include "display.h"
+#include "mqtt.h"
+#include "ota.h"
 #include "settings.h"
 #include "sensor.h"
 
@@ -84,16 +86,20 @@ static void runAction(uint8_t a) {
       displayToast("Reboot...");
       displayLoop();  // draw the toast NOW: the restart below fires before
                       // the main loop's own displayLoop() pass would run
-      sensorHistFlush();  // keep the chart across this reboot
-      delay(600);         // let the user actually read the toast
+      otaRollbackConfirm();  // a pressed button is not a crash: no rollback
+      sensorHistFlush();     // keep the chart across this reboot
+      mqttFlushSave();       // ...and a value a slider set seconds ago
+      delay(600);            // let the user actually read the toast
       ESP.restart();
       break;
 
     case BTN_WIFI:
       displayToast("Wi-Fi reset...");
       displayLoop();  // same: the toast must be visible before we die
-      settings.clearWifi();
+      settings.clearWifi("btn");
+      otaRollbackConfirm();
       sensorHistFlush();
+      mqttFlushSave();
       delay(700);
       ESP.restart();
       break;

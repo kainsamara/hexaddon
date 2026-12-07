@@ -137,68 +137,30 @@ static int lastN = -1;
 static Scope lastScope = Scope::Panel;
 static bool shownBlack = false;
 
-const char *ledsAnimName(uint8_t idx) {
-  switch (idx) {
-    case 0: return "Радуга";
-    case 1: return "Дыхание";
-    case 2: return "Комета";
-    case 3: return "Искры";
-    case 4: return "Плазма";
-    case 5: return "Огонь";
-    case 6: return "Цвет";
-    case 7: return "Волна";
-    case 8: return "Бегунок";
-    case 9: return "Полиция";
-    case 10: return "Театр";
-    case 11: return "Мерцание";
-    case 12: return "Строб";
-    case 13: return "Сдвиг";
-    case 14: return "Вспышка";
-    case 15: return "Вертушка";
-    default: return "?";
-  }
-}
-
-// for the display (ASCII only)
-const char *ledsAnimNameEn(uint8_t idx) {
-  switch (idx) {
-    case 0: return "Rainbow";
-    case 1: return "Breath";
-    case 2: return "Comet";
-    case 3: return "Sparks";
-    case 4: return "Plasma";
-    case 5: return "Fire";
-    case 6: return "Color";
-    case 7: return "Wave";
-    case 8: return "Runner";
-    case 9: return "Police";
-    case 10: return "Theater";
-    case 11: return "Twinkle";
-    case 12: return "Strobe";
-    case 13: return "Scroll";
-    case 14: return "Flash";
-    case 15: return "Propeller";
-    default: return "?";
-  }
-}
-
 // ---------------- effects ----------------
-// out  - buffer to draw into
-// n    - number of leds in this segment
-// off  - global offset of this segment (for persistent state)
-// t    - millis()
-// sp   - speed 0..100
-// c    - primary color
+// out      - buffer to draw into
+// n        - number of leds in this segment
+// off      - global offset of this segment (for persistent state)
+// t        - millis()
+// sp       - speed 0..100
+// c        - primary color
+// rndColor - the color was rolled at random (settings.colorRandom): the
+//            effects that use a HUE of it (rainbow, plasma) then shift by
+//            it, so a new random color visibly moves them
+//
+// A pure function of its arguments (or of the static frame[]/heat[] buffers
+// through `off`): nothing in here reads `settings` — it all comes in as
+// parameters.
 
-static void efxRainbow(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxRainbow(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   uint16_t rate = (uint16_t)sp * 5;  // hue units per second, 0 = static
   uint8_t base = (uint8_t)(((uint32_t)((uint64_t)t * rate / 1000)) & 0xFF);
-  if (settings.colorRandom) base = (uint8_t)(base + rgb2hue(c));
+  if (rndColor) base = (uint8_t)(base + rgb2hue(c));
   uint8_t delta = n > 1 ? (255 + n - 2) / (n - 1) : 0;
   fillRainbow(out, n, base, delta);
 }
 
-static void efxBreath(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxBreath(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   uint16_t period = 6000 - (uint16_t)sp * 55;
   if (period < 400) period = 400;
   uint8_t phase = (uint8_t)((uint32_t)(t % period) * 256 / period);
@@ -206,7 +168,7 @@ static void efxBreath(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
   for (int i = 0; i < n; i++) out[i] = scaleCol(c, b);
 }
 
-static void efxComet(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxComet(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   uint32_t dur = 9000 - (uint32_t)sp * 80;
   if (dur < 600) dur = 600;
   float head = (float)(t % dur) / (float)dur * (n + 8.0f);
@@ -222,7 +184,7 @@ static void efxComet(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
   }
 }
 
-static void efxSparkle(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxSparkle(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   uint8_t fade = 40 + sp / 2;
   uint8_t chance = 6 + sp / 5;
   Col white = {255, 255, 255};
@@ -234,11 +196,11 @@ static void efxSparkle(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) 
   }
 }
 
-static void efxPlasma(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxPlasma(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   uint16_t tt = (uint32_t)t * (4 + sp / 8) / 100;
   uint8_t span = n > 1 ? (uint8_t)(255 / n) : 0;
   uint8_t hue = (uint8_t)(t / 40);
-  if (settings.colorRandom) hue = (uint8_t)(hue + rgb2hue(c));
+  if (rndColor) hue = (uint8_t)(hue + rgb2hue(c));
   for (int i = 0; i < n; i++) {
     uint8_t x = (uint16_t)i * span;
     uint8_t a = (uint8_t)(x * 2u + tt);
@@ -249,7 +211,7 @@ static void efxPlasma(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
   }
 }
 
-static void efxFire(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxFire(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   if (n <= 0) return;
   uint8_t ignite = 12 + sp / 4;
   if (rnd8(100) < ignite) heat[off + rnd8((uint8_t)n)] = 255;
@@ -278,11 +240,11 @@ static void efxFire(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
   }
 }
 
-static void efxSolid(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxSolid(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   fillSolid(out, n, c);
 }
 
-static void efxWave(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxWave(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   uint16_t freq = (n > 1 ? 510 / n : 255) + 4 + sp / 4;
   uint16_t tt = (uint32_t)t * (20 + (uint16_t)sp * 3) / 1000;
   for (int i = 0; i < n; i++) {
@@ -293,7 +255,7 @@ static void efxWave(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
 }
 
 // 8 Бегунок — точка с хвостом бежит туда-обратно
-static void efxRunner(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxRunner(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   if (n <= 0) return;
   if (n == 1) { out[0] = c; return; }
   uint32_t leg = 500 - (uint32_t)sp * 4;
@@ -310,7 +272,7 @@ static void efxRunner(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
 }
 
 // 9 Полиция — два сектора мигают попеременно, медленно вращаясь
-static void efxPolice(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxPolice(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   if (n <= 0) return;
   uint32_t period = 500 - (uint32_t)sp * 4;
   if (period < 80) period = 80;
@@ -326,7 +288,7 @@ static void efxPolice(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
 }
 
 // 10 Театр — каждая третья горит, фаза сдвигается
-static void efxTheater(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxTheater(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   uint32_t step = 400 - (uint32_t)sp * 3;
   if (step < 60) step = 60;
   uint32_t ph = (t / step) % 3;
@@ -335,7 +297,7 @@ static void efxTheater(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) 
 }
 
 // 11 Мерцание — независимые плавные пульсации в палитре выбранного цвета
-static void efxTwinkle(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxTwinkle(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   uint8_t base = rgb2hue(c);
   uint32_t rate = 8 + sp;
   uint32_t adv = (uint32_t)(t * rate / 1000);
@@ -348,7 +310,7 @@ static void efxTwinkle(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) 
 }
 
 // 12 Строб — короткие вспышки всего ряда, цвет/белый попеременно
-static void efxStrobe(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxStrobe(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   uint32_t per = 700 - (uint32_t)sp * 6;
   if (per < 90) per = 90;
   uint32_t idx = t / per;
@@ -363,7 +325,7 @@ static void efxStrobe(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
 }
 
 // 13 Сдвиг — палитра вокруг выбранного цвета едет по ряду
-static void efxScroll(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxScroll(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   uint32_t step = 350 - (uint32_t)sp * 3;
   if (step < 50) step = 50;
   uint32_t shift = t / step;
@@ -375,7 +337,7 @@ static void efxScroll(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
 }
 
 // 14 Вспышка — резкая вспышка всего ряда с затуханием
-static void efxPop(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxPop(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   uint32_t per = 3000 - (uint32_t)sp * 25;
   if (per < 700) per = 700;
   uint32_t ph = t % per;
@@ -390,7 +352,7 @@ static void efxPop(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
 }
 
 // 15 Вертушка — три лопасти цветов крутятся по ряду
-static void efxPropeller(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c) {
+static void efxPropeller(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c, bool rndColor) {
   if (n <= 0) return;
   uint8_t base = rgb2hue(c);
   uint32_t step = 300 - (uint32_t)sp * 2;
@@ -403,31 +365,48 @@ static void efxPropeller(Col *out, int n, int off, uint32_t t, uint8_t sp, Col c
   }
 }
 
-typedef void (*EfxFn)(Col *, int, int, uint32_t, uint8_t, Col);
+typedef void (*EfxFn)(Col *, int, int, uint32_t, uint8_t, Col, bool);
 
+// ONE table is the truth about the effects: the function, its Russian name
+// (the UI list and the MQTT state payloads — HA matches them literally) and
+// its ASCII name for the display. There used to be three separate lists to
+// keep equal by hand, and a dead `name` field on top of that.
 struct Efx {
-  const char *name;
   EfxFn fn;
+  const char *name;    // Russian
+  const char *nameEn;  // ASCII, for the display
 };
 
 static const Efx EFXS[] = {
-    {"Радуга", efxRainbow},
-    {"Дыхание", efxBreath},
-    {"Комета", efxComet},
-    {"Искры", efxSparkle},
-    {"Плазма", efxPlasma},
-    {"Огонь", efxFire},
-    {"Цвет", efxSolid},
-    {"Волна", efxWave},
-    {"Бегунок", efxRunner},
-    {"Полиция", efxPolice},
-    {"Театр", efxTheater},
-    {"Мерцание", efxTwinkle},
-    {"Строб", efxStrobe},
-    {"Сдвиг", efxScroll},
-    {"Вспышка", efxPop},
-    {"Вертушка", efxPropeller},
+    {efxRainbow, "Радуга", "Rainbow"},
+    {efxBreath, "Дыхание", "Breath"},
+    {efxComet, "Комета", "Comet"},
+    {efxSparkle, "Искры", "Sparks"},
+    {efxPlasma, "Плазма", "Plasma"},
+    {efxFire, "Огонь", "Fire"},
+    {efxSolid, "Цвет", "Color"},
+    {efxWave, "Волна", "Wave"},
+    {efxRunner, "Бегунок", "Runner"},
+    {efxPolice, "Полиция", "Police"},
+    {efxTheater, "Театр", "Theater"},
+    {efxTwinkle, "Мерцание", "Twinkle"},
+    {efxStrobe, "Строб", "Strobe"},
+    {efxScroll, "Сдвиг", "Scroll"},
+    {efxPop, "Вспышка", "Flash"},
+    {efxPropeller, "Вертушка", "Propeller"},
 };
+static_assert(sizeof(EFXS) / sizeof(EFXS[0]) == NUM_ANIMS,
+              "EFXS and NUM_ANIMS (settings.h) drifted apart: the settings clamp "
+              "and the effect list index the same range");
+
+const char *ledsAnimName(uint8_t idx) {
+  return idx < NUM_ANIMS ? EFXS[idx].name : "?";
+}
+
+// for the display (ASCII only)
+const char *ledsAnimNameEn(uint8_t idx) {
+  return idx < NUM_ANIMS ? EFXS[idx].nameEn : "?";
+}
 
 // ---------------- random color mode (settings.colorRandom) ----------------
 // sharp effects re-roll the hue at each effect iteration,
@@ -648,10 +627,11 @@ void ledsLoop() {
       c = rndEffColor(settings.anim % NUM_ANIMS, settings.speed,
                       settings.scope == Scope::Panel ? PANEL_LEDS : n, now);
     if (settings.scope == Scope::Chain) {
-      e.fn(frame, n, 0, now, settings.speed, c);
+      e.fn(frame, n, 0, now, settings.speed, c, settings.colorRandom);
     } else {
       for (int p = 0; p < settings.panels && p * PANEL_LEDS + PANEL_LEDS <= MAX_LEDS; p++) {
-        e.fn(frame + p * PANEL_LEDS, PANEL_LEDS, p * PANEL_LEDS, now, settings.speed, c);
+        e.fn(frame + p * PANEL_LEDS, PANEL_LEDS, p * PANEL_LEDS, now, settings.speed, c,
+             settings.colorRandom);
       }
     }
   }

@@ -2030,6 +2030,16 @@ html[data-theme="light"] #toast.err{
       </div>
 
       <div class="row">
+        <span class="lab">Передавать показания датчика
+        </span>
+
+        <label class="sw">
+          <input type="checkbox" id="mqttSensor">
+          <span></span>
+        </label>
+      </div>
+
+      <div class="row">
         <span class="lab">Состояние</span>
         <span class="v small" id="mqttState">--</span>
       </div>
@@ -2302,12 +2312,17 @@ function setHdrSub(text){
 /* и показываем фразу */
 $('hdrSub').textContent = hdrPhrase;
 
+/* часы устройства синхронизированы? (до NTP время стоит около 1970/2020);
+   то же число, что TIME_SYNCED_AFTER в settings.h */
+const TIME_SYNCED_AFTER = 1700000000;
+
 let cfg = null;
 let st = null;
 let saveTimer = null;
 let saveBusy = false;
 let lastSaveAt = 0;
 let saveFail = 0;
+let afterSave = null;  // run once the next POST has gone through (see saveThen)
 let stBusy = false;
 let localEditAt = 0;  // last local mutation of `st` (discard stale polls)
 
@@ -2419,9 +2434,21 @@ function saveNow(ms){
 }
 
 
-/* POST the whole cfg, but never let the response overwrite values the
-   user changed while the request was in flight (that was the "settings
-   get lost during sync" bug). */
+/* сохранить и только потом сделать fn: fn выполнится один раз, когда
+   POST с текущим cfg дойдёт до устройства (в т.ч. после POST, который уже
+   был в полёте). Нужно там, где следующему запросу нужны сохранённые
+   данные на устройстве. */
+function saveThen(fn){
+  if(!cfg)
+    return;
+
+  afterSave = fn;
+  saveNow(0);
+}
+
+
+/* POST the whole cfg; a POST in flight chains the next one, a failed
+   POST is retried - an edit is never dropped. */
 async function runSave(){
 
   saveTimer = null;
@@ -2434,23 +2461,27 @@ async function runSave(){
 
   saveBusy = true;
 
+  /* the saveThen callback is taken by the call that REALLY sends this
+     POST (we are past the saveBusy check): a POST already in flight has
+     taken its own - or lived before saveThen - and must not run a
+     callback registered after it left. The old global pickup let POST #1
+     (saved without the new histStepMin) run the callback and loadHist
+     read the old ring */
+  const myAfter = afterSave;
+  afterSave = null;
+
   const sent = JSON.parse(JSON.stringify(cfg));
 
   try{
     const r = await jpost('/api/config', sent);
 
-    for(const k in r){
-      if(k === 'reboot' || k === 'ok')
-        continue;
-
-      try{
-        if(JSON.stringify(cfg[k]) === JSON.stringify(sent[k]))
-          cfg[k] = r[k];
-      }catch(e){}
-    }
-
     lastSaveAt = Date.now();
     saveFail = 0;
+
+    /* то, что ждало именно этого POST (saveThen) - ровно один раз, и ВНЕ этого
+       try: колбэк - не часть сохранения, его исключение не "сбой записи" */
+    if(myAfter)
+      setTimeout(myAfter, 0);
 
     if(r.reboot){
       /* смена имени хоста: после перезагрузки старое имя исчезнет из mDNS —
@@ -2470,6 +2501,11 @@ async function runSave(){
       toast('Не удалось сохранить: ' + errMsg(e), true);
     else if(saveFail === 3)
       toast('Нет связи с устройством, повторяю...', true);
+
+    /* POST не прошёл - колбэк ждёт следующего, который дойдёт (более
+       свежий saveThen, случившийся за время полёта, не затираем) */
+    if(myAfter && !afterSave)
+      afterSave = myAfter;
 
     /* keep the value and retry - dropping it here would lose the edit */
     if(saveTimer === null)
@@ -2514,54 +2550,150 @@ $('overlay').addEventListener('click', ()=>{
 });
 
 
-function waitRestart(msg,okWhen,goHost,timeoutMs){
+/* общий признак ребута для waitRestart и обоих OTA-путей:
+   - смена версии против сохранённой ДО, или
+   - uptime меньше зафиксированного ДО, или
+   - защёлка "был неответ, затем пришёл ответ": действие, выполненное в
+     первые секунды после включения (uptime меньше времени загрузки до
+     первого ответа), раньше не срабатывало - всё время ожидания и ложная
+     ошибка. Ложное срабатывание от сетевого моргета безопасно: итог -
+     перезагрузка страницы или переход. Контракт: det(null) = неответ */
+function rebootDetector(ver0, up0){
+  let baseVer = ver0 || null;
+  let baseUp = (typeof up0 === 'number') ? up0 : null;
+  let sawDown = false;
+
+  return s => {
+    if(!s){
+      sawDown = true;
+      return false;
+    }
+    if(baseVer === null){
+      baseVer = s.version || null;
+      baseUp = typeof s.uptime === 'number' ? s.uptime : null;
+    }
+    return sawDown ||
+      (baseVer !== null && s.version !== baseVer) ||
+      (baseUp !== null && typeof s.uptime === 'number' && s.uptime < baseUp);
+  };
+}
+
+
+/* ждём возвращения устройства после перезагрузки. CSP страницы
+   (connect-src 'self') запрещает fetch к чужому origin - старый no-cors
+   опрос нового имени молча отбрасывался и через таймаут показывал ложное
+   "Не отвечает". Поэтому готовность ждём same-origin (/api/status), факт
+   ребута - rebootDetector(), на готовое устройство уходим навигацией -
+   location CSP не ограничивает */
+function waitRestart(msg,okWhen,goHost,timeoutMs,portalHint){
+  /* страница открыта по IP-литералу? (проверки IPv4 достаточно: адрес
+     тут выдаёт DHCP v4 или пользователь; .local-имя IP-литералом не
+     бывает). От этого зависит, ответит ли same-origin ПОСЛЕ ребута */
+  const hostIsIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(location.hostname);
+  const ipNow = (st && st.sta && st.sta.ip) || null;
+
+  /* годный IPv4: четыре октета и не "0.0.0.0". В портале STA выключена
+     и sta.ip = WiFi.localIP() = "0.0.0.0" - такой адрес целью перехода
+     и в надписи быть не может (регрессия раунда 3) */
+  const goodIp = v =>
+    !!v && v !== '0.0.0.0' && /^\d{1,3}(\.\d{1,3}){3}$/.test(v);
+
+  /* страница открыта на адресе ТОЧКИ портала: фактический исход там -
+     reload() на месте (см. targetUrl), обещать переход по имени нельзя */
+  const onPortalAp =
+    hostIsIp && !!(st && st.portal && st.ap && st.ap.ip === location.hostname);
+
   overlay(
     'Перезагрузка',
     msg,
     goHost
-      ? 'Открою http://' + goHost + ' автоматически'
+      ? (onPortalAp
+          ? 'Страница обновится сама'
+          : 'Открою http://' + (hostIsIp && goodIp(ipNow) ? ipNow : goHost) + ' автоматически')
       : ''
   );
 
   const t0 = Date.now();
-  const url = goHost ? ('http://' + goHost + '/') : '';
   const limit = timeoutMs || 60000;
 
+  /* явный детектор (OTA-пути: значения ДО обновления) или общий от
+     текущего статуса; вызывается и с null (неответ) */
+  const cameBack = okWhen || rebootDetector(
+    (st && st.version) || null,
+    (st && typeof st.uptime === 'number') ? st.uptime : null
+  );
+
+  /* цель перехода: со страницы, открытой ПО IP из домашней сети, уходим
+     на новый IP устройства из статуса (на Android .local не резолвится -
+     см. портал в net.cpp, вкладка ушла бы в DNS-ошибку), иначе на
+     переданное имя. Отвечает ПОРТАЛ, и страница открыта с адреса его
+     точки (s.ap.ip == location.hostname): после forget/factory/rename
+     устройство снова поднимет ту же точку и wildcard-DNS - остаёмся на
+     месте (пустой url = location.reload). 0.0.0.0 целью не бывает */
+  const targetUrl = s => {
+    if(!goHost) return '';
+    if(s && s.portal && s.ap && s.ap.ip === location.hostname)
+      return '';
+    const ip = hostIsIp
+      ? (goodIp(s && s.sta && s.sta.ip) ? s.sta.ip
+         : (goodIp(ipNow) ? ipNow : null))
+      : null;
+    return 'http://' + (ip || goHost) + '/';
+  };
+
+  /* страница по СТАРОМУ .local (не портал-сброс): после переименования
+     это имя не резолвится, same-origin не ответит никогда - первый
+     неответ означает "ребут пошёл", даём устройству 9 с и уходим на
+     целевой url, не выживая весь таймаут с устаревшей ошибкой */
+  let missAt = 0;
+
   const iv = setInterval(async ()=>{
+
+    let s = null;
+
     try{
+      s = await jget('/api/status');
+    }catch(e){
+      /* нет ответа: перезагружается или уже ушла в портал - ждём дальше */
+    }
 
-      if(goHost){
-        /* новое имя живёт в другом origin: обычный fetch заблокирует
-           CORS, а no-cors резолвится, как только хост начал отвечать
-           (в портале его резолвит DNS-перехват, в домашней сети — mDNS) */
-        await fetch(
-          url + 'api/status?r=' + Date.now(),
-          {mode:'no-cors', cache:'no-store'}
-        );
+    if(s)
+      missAt = 0;
+    else if(goHost && !hostIsIp && !portalHint && !missAt)
+      missAt = Date.now();
 
-        clearInterval(iv);
-        location.href = url;
-        return;
-      }
+    if(missAt && Date.now()-missAt >= 9000){
+      clearInterval(iv);
+      location.href = targetUrl(null);
+      return;
+    }
 
-      const s = await jget('/api/status');
+    if(cameBack(s)){
+      clearInterval(iv);
 
-      if(!okWhen || okWhen(s)){
-        clearInterval(iv);
+      /* пустой url = остались на месте (портал-точка, см. targetUrl) */
+      const u = goHost ? targetUrl(s) : '';
+      if(u)
+        location.href = u;
+      else
         location.reload();
-      }
 
-    }catch(e){}
+      return;
+    }
 
     if(Date.now()-t0 > limit){
       clearInterval(iv);
 
       overlayMsg(
         'Не отвечает',
-        goHost
-          ? 'Не удалось найти ' + goHost + '. ' +
-            'Открой адрес вручную, когда устройство загрузится.'
-          : 'Устройство не вышло на связь. Подключитесь к его точке доступа или проверьте питание.',
+        portalHint
+          ? 'Устройство перезагрузилось в режим настройки. ' +
+            'Подключись к его точке доступа ' + portalApName() +
+            ' - страница откроется сама.'
+          : goHost
+            ? 'Не удалось найти ' + goHost + '. ' +
+              'Открой адрес вручную, когда устройство загрузится.'
+            : 'Устройство не вышло на связь. Подключитесь к его точке доступа или проверьте питание.',
         '',
         false
       );
@@ -2595,9 +2727,6 @@ $('tabs').addEventListener('click',e=>{
         s.id === 'tab-' + b.dataset.tab
       );
     });
-
-  if(b.dataset.tab === 'addons')
-    requestAnimationFrame(fitCards);
 
   /* якорь вкладки в урле (#status, #panels, ...) - replaceState,
      чтобы кнопка "назад" не листала вкладки */
@@ -2949,12 +3078,6 @@ function liveModes(){
 }
 
 
-function presentIdx(){
-  return ((st && st.displays) || [])
-    .map(d => addrIdx(d.addr));
-}
-
-
 /* image editor */
 
 const ED = [0,1].map(()=>({
@@ -3021,7 +3144,11 @@ function updateCards(se){
     const reading = se.temp == null;
     const tempTxt = reading ? 'чтение…' : se.temp.toFixed(1) + ' °C';
     const humTxt  = se.hum != null ? se.hum.toFixed(0) + ' %' : null;
-    const presTxt = reading ? 'чтение…' : se.pres.toFixed(0) + ' mmHg';
+    /* pres бывает null при валидной температуре - как в sensorReadHtml
+       и renderDash, показываем прочерк вместо падения toFixed */
+    const presTxt = reading
+      ? 'чтение…'
+      : (se.pres == null ? '--' : se.pres.toFixed(0) + ' mmHg');
 
     $('i2cCards')
       .querySelectorAll('[data-role="seTemp"]')
@@ -3070,11 +3197,6 @@ const ICO_SENS =
   'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
   '<path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/>' +
   '</svg>';
-
-
-function fitCards(){}
-
-window.addEventListener('resize', fitCards);
 
 
 function buildCards(pres,se,modes){
@@ -3138,8 +3260,6 @@ function buildCards(pres,se,modes){
         loadAddr(i);
     }
   });
-
-  requestAnimationFrame(fitCards);
 }
 
 
@@ -3808,7 +3928,7 @@ $('histCv').addEventListener('mousemove', e=>{
     what = 'P';
   }
 
-  const when = best.ts > 1700000000
+  const when = best.ts > TIME_SYNCED_AFTER
     ? fmtTs(best.ts)
     : 'время не синхронизировано';
 
@@ -3869,8 +3989,8 @@ async function loadHist(){
   }
 
   const synced =
-    (j.ts || []).some(v => v > 1700000000) &&
-    j.now && j.now > 1700000000;
+    (j.ts || []).some(v => v > TIME_SYNCED_AFTER) &&
+    j.now && j.now > TIME_SYNCED_AFTER;
 
   drawHist(cv, j, synced);
 }
@@ -3945,7 +4065,7 @@ async function exportHist(){
   for(let i = 0; i < j.t.length; i++){
 
     const ts = (j.ts && j.ts[i]) || 0;
-    const ok = ts > 1700000000;
+    const ok = ts > TIME_SYNCED_AFTER;
 
     pts.push({
       ts: ok ? ts : null,
@@ -4006,7 +4126,9 @@ $('histClose').onclick = closeHist;
 $('histSave').onclick = exportHist;
 
 /* смена периода опроса: сохраняем в конфиг устройства (кольцо на
-   устройстве сбросится само) и сразу подтягиваем опустевший график */
+   устройстве сбросится само) и подтягиваем опустевший график - ПОСЛЕ
+   сохранения: GET, уходивший раньше POST, возвращал старое кольцо
+   (с прежним периодом) вплоть до следующего обновления раз в 30 с */
 $('histStep').onchange = e=>{
 
   if(!cfg) return;
@@ -4016,8 +4138,7 @@ $('histStep').onchange = e=>{
   if(v === cfg.histStepMin) return;
 
   cfg.histStepMin = v;
-  saveNow();
-  loadHist();
+  saveThen(loadHist);
 };
 
 $('histModal').addEventListener('click', e=>{
@@ -4090,34 +4211,76 @@ function renderDash(){
   const displays = st.displays || [];
   const se = st.sensor || {};
 
-  let h = '';
+  /* Карточки пересобираются, только когда меняется их НАБОР (появился или
+     пропал дисплей, датчик, строка давления); текст и состояние пишутся в
+     готовые узлы. innerHTML на каждом опросе (2,5 с) подменял кнопку под
+     пальцем - часть тапов по карточкам на телефоне терялась. */
+  const parts = [];
 
+  if(se.present){
+    if(se.temp != null) parts.push(se.temp.toFixed(1) + ' °C');
+    if(se.hum != null)  parts.push(se.hum.toFixed(0) + ' %');
+  }
+
+  const hasPres = se.present && se.pres != null;
+
+  const shape =
+    displays.map(d=>d.addr).join(',') + '|' +
+    (se.present ? 1 : 0) + (hasPres ? 1 : 0);
+
+  if(el.dataset.shape !== shape){
+    el.dataset.shape = shape;
+
+    let h = '';
+
+    displays.forEach(d=>{
+      const i = addrIdx(d.addr);
+      h += `
+      <button class="dashBtn" data-dash-display="${i}">
+        ${ICO_DASH_DISP}
+        <div class="dashTitle">Дисплей ${esc(d.addr)}</div>
+        <div class="dashState"></div>
+      </button>`;
+    });
+
+    if(se.present){
+      h += `
+      <div class="dashBtn dashInfo">
+        ${ICO_DASH_SENS}
+        <div class="dashTitle"></div>
+        ${hasPres ? '<div class="dashTitle"></div>' : ''}
+      </div>`;
+    }
+
+    el.innerHTML = h;
+  }
+
+  /* состояние и текст - в готовых узлах */
   displays.forEach(d=>{
     const i = addrIdx(d.addr);
     const m = dm[i] || 'info';
+    const card = el.querySelector('[data-dash-display="' + i + '"]');
 
-    h += `
-    <button class="dashBtn${m !== 'off' ? ' on' : ''}" data-dash-display="${i}">
-      ${ICO_DASH_DISP}
-      <div class="dashTitle">Дисплей ${esc(d.addr)}</div>
-      <div class="dashState">${modeWord(m)}</div>
-    </button>`;
+    if(!card)
+      return;
+
+    card.classList.toggle('on', m !== 'off');
+
+    const stt = card.querySelector('.dashState');
+    if(stt)
+      stt.textContent = modeWord(m);
   });
 
   if(se.present){
-    const parts = [];
-    if(se.temp != null) parts.push(se.temp.toFixed(1) + ' °C');
-    if(se.hum != null)  parts.push(se.hum.toFixed(0) + ' %');
+    const card = el.querySelector('.dashInfo');
+    const titles = card ? card.querySelectorAll('.dashTitle') : [];
 
-    h += `
-    <div class="dashBtn dashInfo">
-      ${ICO_DASH_SENS}
-      <div class="dashTitle">${parts.length ? parts.join(' · ') : '-'}</div>
-      ${se.pres != null ? `<div class="dashTitle">${se.pres.toFixed(0)} mmHg</div>` : ''}
-    </div>`;
+    if(titles[0])
+      titles[0].textContent = parts.length ? parts.join(' · ') : '-';
+
+    if(hasPres && titles[1])
+      titles[1].textContent = se.pres.toFixed(0) + ' mmHg';
   }
-
-  el.innerHTML = h;
 }
 
 /* =========================================================
@@ -4384,10 +4547,13 @@ function renderCfg(){
 
   setVal($('hostname'), cfg.hostname);
 
-  /* часовой пояс: неизвестное устройству значение показываем как есть */
+  /* часовой пояс: неизвестное устройству значение показываем как есть -
+     ровно одним <option>, а не дублем на каждый вызов renderCfg */
   const tzSel = $('tzSel');
   if(tzSel){
-    if(cfg.tz && !TZ_LIST.some(z=>z[0] === cfg.tz))
+    if(cfg.tz &&
+       !TZ_LIST.some(z=>z[0] === cfg.tz) &&
+       !Array.from(tzSel.options).some(o=>o.value === cfg.tz))
       tzSel.insertAdjacentHTML(
         'beforeend',
         '<option value="' + cfg.tz + '">' + cfg.tz + '</option>'
@@ -4407,6 +4573,8 @@ function renderCfg(){
   setVal($('mqttPort'), cfg.mqttPort || 1883);
   setVal($('mqttUser'), cfg.mqttUser || '');
   setVal($('mqttPass'), cfg.mqttPass || '');
+  /* без ключа = включено: такова фабричная настройка прошивки */
+  $('mqttSensor').checked = cfg.mqttSensor !== false;
 
   $('hostHintName').textContent = cfg.hostname || 'hexaddon';
 
@@ -4830,10 +4998,6 @@ $('schedRules').addEventListener('change', e=>{
     r.h = +(p[0] || 0);
     r.m = +(p[1] || 0);
   }
-  else if(f === 'h')
-    r.h = +e.target.value;
-  else if(f === 'm')
-    r.m = +e.target.value;
   else if(f === 'act')
     r.act = e.target.value === '1';
   else if(f === 'dur')
@@ -4852,15 +5016,16 @@ $('schedRules').addEventListener('change', e=>{
 
 /* часы устройства синхронизированы? (до NTP время стоит около 1970/2020) */
 function schedClockOk(){
-  return st && typeof st.now === 'number' && st.now > 1700000000;
+  return st && typeof st.now === 'number' && st.now > TIME_SYNCED_AFTER;
 }
 
-/* смещение локальной зоны устройства в секундах: cfg.tz — POSIX-строка
-   вида "UTC-3" (знак по POSIX инвертирован: UTC-3 = UTC+3) */
+/* смещение локальной зоны устройства в секундах: cfg.tz - POSIX-строка
+   вида "UTC-3" (знак по POSIX инвертирован: UTC-3 = UTC+3), "UTC0" - без знака
+   (регэксп когда-то требовал знак, и UTC0 молча превращался в +3 ч) */
 function schedTzOff(){
-  const m = ((cfg && cfg.tz) || 'UTC-3').match(/^UTC(?:([+-])(\d+))?$/);
+  const m = ((cfg && cfg.tz) || 'UTC-3').match(/^UTC(?:([+-])?(\d+))?$/);
   if(!m) return 3*3600;
-  if(!m[1]) return 0;
+  if(!m[2]) return 0;
   return (m[1] === '-' ? 1 : -1) * (+m[2]) * 3600;
 }
 
@@ -4950,8 +5115,28 @@ function renderDashSched(){
 
   const clock = schedClockOk();
   const now = clock ? schedLocalMs() : 0;
+  const grid = $('dashSched');
 
-  $('dashSched').innerHTML = list.map((r,ix)=>{
+  /* Карточки пересобираются, только когда меняется ЧИСЛО правил; текст и
+     состояние пишутся в готовые узлы (та же причина, что в renderDash:
+     innerHTML на каждом опросе подменял кнопку под пальцем). Первая строка -
+     dashTitle: под ней написано правило #dashSched .dashTitle, а класс "c"
+     в стилях не существовал. */
+  if(grid.children.length !== list.length){
+    grid.innerHTML = list.map((r,ix)=>
+      '<button type="button" class="dashBtn" data-six="' + ix + '">' +
+        '<div class="dashTitle"></div>' +
+        '<div class="dashState"></div>' +
+        '<div class="dashState"></div>' +
+        '<div class="dashSub"></div>' +
+      '</button>'
+    ).join('');
+  }
+
+  list.forEach((r,ix)=>{
+
+    const b = grid.children[ix];
+    const lines = b.children;
 
     const w = clock
       ? schedWhen(r, now)
@@ -4962,14 +5147,13 @@ function renderDashSched(){
                : w.t === null ? 'Дни не выбраны'
                : schedLeft(w.t, now);
 
-    return '<button type="button" class="dashBtn' + (r.on ? ' on' : '') +
-             '" data-six="' + ix + '">' +
-      '<div class="c">' + w.label + '</div>' +
-      '<div class="dashState">' + schedWho(r) + '</div>' +
-      '<div class="dashState">' + schedAct(r) + '</div>' +
-      '<div class="dashSub">' + left + '</div>' +
-    '</button>';
-  }).join('');
+    b.classList.toggle('on', !!r.on);
+
+    lines[0].textContent = w.label;
+    lines[1].textContent = schedWho(r);
+    lines[2].textContent = schedAct(r);
+    lines[3].textContent = left;
+  });
 }
 
 /* клик по карточке = тумблер правила (синхронно с редактором в Панелях) */
@@ -5043,31 +5227,6 @@ function setMode(i,v){
 
   st.displayModes[i] =
     v;
-
-  devKey = null;
-  localEditAt = Date.now();
-
-  renderStatus();
-  saveNow(0);
-}
-
-
-function setModesAll(v){
-
-  if(!cfg || !st)
-    return;
-
-  if(!cfg.displayModes)
-    cfg.displayModes = ['info','info'];
-
-  if(!st.displayModes)
-    st.displayModes =
-      (cfg.displayModes || []).slice();
-
-  presentIdx().forEach(i=>{
-    cfg.displayModes[i] = v;
-    st.displayModes[i] = v;
-  });
 
   devKey = null;
   localEditAt = Date.now();
@@ -6575,6 +6734,14 @@ $('mqttPass').onchange = e=>{
   saveNow(0);
 };
 
+/* выкл = устройство убирает сущности датчика из HA (и не анонсирует их),
+   вкл = сущности следуют за датчиком; переподключения к брокеру не нужно */
+$('mqttSensor').onchange = e=>{
+  if(!cfg) return;
+  cfg.mqttSensor = e.target.checked;
+  saveNow(0);
+};
+
 
 function bindGpio(n){
 
@@ -6618,7 +6785,9 @@ const BTN_OPTS = [
   ['gpio1',     'Переключить GPIO1'],
   ['gpio2',     'Переключить GPIO2']
 ];
-const BTN_DEFAULTS = ['light','power','reboot','wifireset'];
+/* дефолт прошивки (settings.h: btnAct): одиночное нажатие - питание,
+   двойное - подсветка, удержание 2 с - перезагрузка, 10 с - сброс Wi-Fi */
+const BTN_DEFAULTS = ['power','light','reboot','wifireset'];
 
 [0,1,2,3].forEach(i=>{
   const sel = $('btnAct' + i);
@@ -7129,13 +7298,14 @@ $('btnForget').onclick =
         {}
       );
 
-      /* как только пользователь подключится к точке, DNS-перехват портала
-         ответит на старое имя устройства — открываем портал в этой вкладке */
+      /* same-origin /api/status замолчит (STA выключена, портал на своей
+         частоте): дождёмся таймаута и подскажем точку доступа */
       waitRestart(
         'Сеть забыта. Устройство перезагружается в режим настройки.',
         null,
         ((cfg && cfg.hostname) || 'hexaddon') + '.local',
-        180000
+        180000,
+        true
       );
 
       overlayMsg(
@@ -7155,8 +7325,6 @@ $('btnForget').onclick =
     }
   };
 
-
-let hostTimer = null;
 
 function hostClean(v){
   v = String(v || '').toLowerCase().replace(/[^a-z0-9-]/g, '');
@@ -7178,7 +7346,6 @@ $('hostname').onchange = e=>{
   e.target.value = cfg.hostname;
   $('hostHintName').textContent =
     cfg.hostname;
-  clearTimeout(hostTimer);
   saveNow(0);
 };
 
@@ -7228,12 +7395,14 @@ $('btnFactory').onclick =
         {}
       );
 
-      /* как у «Забыть сеть»: подключился к точке — портал откроется сам */
+      /* как у "Забыть сеть": same-origin замолчит, после таймаута
+         подскажем точку доступа */
       waitRestart(
         'Настройки стёрты. Устройство перезагружается в режим настройки.',
         null,
         ((cfg && cfg.hostname) || 'hexaddon') + '.local',
-        180000
+        180000,
+        true
       );
 
       overlayMsg(
@@ -7298,6 +7467,14 @@ $('otaFile').onchange = e=>{
     '0 %'
   );
 
+  /* факт ребута после прошивки: rebootDetector от значений ДО обновления
+     (версия изменилась, uptime сбросился, или "был неответ, затем ответ").
+     Без этого первый же ответ ещё живого старого образца перезагружал
+     страницу раньше времени */
+  const ver0 = (st && st.version) || null;
+  const up0 = (st && typeof st.uptime === 'number') ? st.uptime : null;
+  const otaRebooted = rebootDetector(ver0, up0);
+
   const xhr =
     new XMLHttpRequest();
 
@@ -7318,7 +7495,8 @@ $('otaFile').onchange = e=>{
 
     if(xhr.status === 200){
       waitRestart(
-        'Прошивка обновлена, устройство перезагружается...'
+        'Прошивка обновлена, устройство перезагружается...',
+        otaRebooted
       );
       return;
     }
@@ -7365,6 +7543,7 @@ $('otaFile').onchange = e=>{
    ========================================================= */
 
 let updTimer = null;
+let updTries = 0;  /* попытки дождаться ответа "checking" (лимит в updCheck) */
 
 async function updCheck(){
 
@@ -7389,10 +7568,21 @@ async function updCheck(){
   clearTimeout(updTimer);
 
   if(j.checking){
+    /* без лимита фоновая задача, которой не хватило памяти, оставляла
+       бы "Проверка…" навсегда - после ~20 попыток (~40 с) фиксируем
+       финальное состояние, как у ошибки проверки */
+    if(++updTries >= 20){
+      $('updLabel').textContent = 'Проверка не завершилась';
+      $('updBtn').disabled = true;
+      $('hdrUpd').hidden = true;
+      return;
+    }
     $('updLabel').textContent = 'Проверка…';
     updTimer = setTimeout(updCheck, 2000);
     return;
   }
+
+  updTries = 0;
 
   if(j.error){
     $('updLabel').textContent = 'Ошибка проверки';
@@ -7425,6 +7615,14 @@ $('updBtn').onclick = async ()=>{
   )
     return;
 
+  /* факт ребута: rebootDetector от значений ДО обновления (версия
+     изменилась, uptime сбросился, или "был неответ, затем ответ"). Без
+     этого stage "done" живёт на устройстве ещё REBOOT_DELAY_MS = 4 c,
+     первый же /api/status отвечал и страница перезагружалась до рестарта */
+  const ver0 = (st && st.version) || null;
+  const up0 = (st && typeof st.uptime === 'number') ? st.uptime : null;
+  const otaRebooted = rebootDetector(ver0, up0);
+
   try{
     await jpost('/api/update/ota', {});
   }catch(e){
@@ -7435,8 +7633,25 @@ $('updBtn').onclick = async ()=>{
   overlay('Обновление', 'Загрузка с GitHub', '0 %');
 
   const t0 = Date.now();
+  /* общий таймаут молчания: пока /api/update/ota хоть что-то отвечает,
+     мониторинг жив (медленная загрузка - не ошибка); 120 с без единого
+     ответа - устройство не вернулось, и вечный спиннер никому не нужен.
+     Финальное сообщение без спиннера закрывается кликом (см. #overlay) */
+  const SILENCE_MS = 120000;
+  let lastOk = Date.now();
 
   const iv = setInterval(async ()=>{
+
+    if(Date.now()-lastOk > SILENCE_MS){
+      clearInterval(iv);
+      overlayMsg(
+        'Обновление',
+        'Устройство слишком долго не отвечало.',
+        'Если оно перезагрузилось - обнови страницу и проверь версию.',
+        false
+      );
+      return;
+    }
 
     let s;
 
@@ -7446,11 +7661,16 @@ $('updBtn').onclick = async ()=>{
       return;  /* устройство перезагружается - ждём ответа */
     }
 
+    lastOk = Date.now();
+
     if(s.state === 'download'){
       $('ovMsg2').textContent = s.progress + ' %';
     }else if(s.state === 'done'){
       clearInterval(iv);
-      waitRestart('Прошивка обновлена, устройство перезагружается...');
+      waitRestart(
+        'Прошивка обновлена, устройство перезагружается...',
+        otaRebooted
+      );
     }else if(s.state === 'error'){
       clearInterval(iv);
       overlayMsg(
@@ -7462,7 +7682,10 @@ $('updBtn').onclick = async ()=>{
     }else if(s.state === 'idle' && Date.now()-t0 > 20000){
       /* перезагрузка уже прошла, пока страница не опрашивала */
       clearInterval(iv);
-      waitRestart('Прошивка обновлена, устройство перезагружается...');
+      waitRestart(
+        'Прошивка обновлена, устройство перезагружается...',
+        otaRebooted
+      );
     }
 
   }, 1000);
@@ -7534,6 +7757,24 @@ function syncCfgFromStatus(t0){
   upd(
     'brightness',
     st.brightness
+  );
+
+  /* правки из HA (MQTT): /api/status отдаёт их теперь явно, иначе любое
+     сохранение страницы откатывало скорость/цвет/случайный цвет значениями
+     из устаревшего cfg */
+  upd(
+    'speed',
+    st.speed
+  );
+
+  upd(
+    'colorRandom',
+    st.colorRandom
+  );
+
+  upd(
+    'color',
+    st.color
   );
 
   upd(

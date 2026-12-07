@@ -5,7 +5,10 @@
 #include <Update.h>
 #include <WiFi.h>
 #include <Wire.h>
+#include <atomic>
+#include <esp_task_wdt.h>
 #include <time.h>
+#include <utility>
 
 #include "leds.h"
 #include "display.h"
@@ -32,13 +35,48 @@
 // socket reads, parsing, handlers, JSON - runs inside webLoop() in the
 // main Arduino loop, the same context as settings/display/leds, so there
 // are no cross-task races by construction. Intended load: 1-2 clients.
+//
+// Responses are QUEUED, never written blocking. A handler only builds the
+// head and the body (a String moved into the slot, or PROGMEM it points
+// at), and the socket is fed from serviceSlot() with whatever it takes per
+// pass. A peer with a closed TCP window (bad link, phone in power save) used
+// to park the WHOLE device inside write() - up to 3 s per write, and for as
+// long as a trickling 48 KB page kept making "progress". Now such a client
+// only occupies its own slot, until TX_STALL_MS pass without progress.
 // ===========================================================================
 
-#define HTTP_MAX_CLIENTS 6
+// 4 slots, 4 KB each. The page is one keep-alive connection, a second phone
+// is another: 1-2 clients is the real load, 4 leaves headroom. 6 x 8 KB was
+// 48 KB of .bss for bodies that never exceed 2.1 KB (a display image is a
+// 2048-char hex string in JSON); 4 KB is also the ceiling of one NVS string,
+// so nothing storable could be POSTed in a larger body anyway.
+#define HTTP_MAX_CLIENTS 4
 #define REQ_HEAD_MAX 2048    // request line + headers
-#define BODY_MAX 8192        // JSON bodies; /api/update streams instead
+#define BODY_MAX 4096        // JSON bodies; /api/update streams instead
 #define KEEPALIVE_IDLE_MS 6000
 #define BODY_STALL_MS 15000  // body announced but stopped arriving
+#define TX_STALL_MS 3000     // peer stopped reading the response: drop it
+#define TX_CHUNK 1024        // bytes per socket write while sending a response
+// absolute deadlines, on top of the per-byte activity ones: a peer feeding
+// one byte every few seconds made "progress" forever and kept its slot
+#define HEAD_MAX_MS 10000UL   // request line + headers must be in by then
+#define REQ_MAX_MS 30000UL    // ...and a regular body too (the OTA stream has its own stall logic)
+
+// Security headers of the page (sent by serveIndex). The UI is one
+// self-contained file - no external script, style, font or image, every
+// request goes back to this device - and the policy states exactly that:
+// whatever a hostile network could make the page load from elsewhere, the
+// browser refuses. script/style keep 'unsafe-inline' because the whole UI IS
+// inline; a hash-based policy (which would also disarm injected inline
+// handlers) needs a build-time hash and a real browser to validate against.
+#define INDEX_SECURITY_HEADERS                                                  \
+  "Content-Security-Policy: default-src 'self'; script-src 'self' "             \
+  "'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: "     \
+  "data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "             \
+  "form-action 'self'; frame-ancestors 'none'\r\n"                              \
+  "X-Frame-Options: DENY\r\n"                                                   \
+  "X-Content-Type-Options: nosniff\r\n"                                         \
+  "Referrer-Policy: no-referrer\r\n"
 
 static WiFiServer http(80);
 static uint32_t restartAt = 0;
@@ -68,10 +106,24 @@ struct HttpSlot {
   bool headDone = false;
   bool keepAlive = true, stream = false;  // stream = /api/update -> Update.h
   uint32_t lastActivity = 0;
+  uint32_t reqAt = 0;  // first byte of the CURRENT request: base of the absolute deadlines
+
+  // response in flight (see the TX note on top)
+  bool sending = false;
+  String txHead;                   // status line + headers
+  String txBody;                   // heap body: JSON, errors
+  const uint8_t *txMem = nullptr;  // or a static body (PROGMEM): referenced, not copied
+  size_t txLen = 0;                // body length
+  size_t txPos = 0;                // bytes of [head + body] handed to the socket so far
+  uint32_t txProgressAt = 0;       // when the socket last took something
 };
 static HttpSlot slot[HTTP_MAX_CLIENTS];
 
 static void resetSlot(HttpSlot &s, bool close) {
+  // A peer that vanished mid-upload must release the OTA slot: Update.isRunning()
+  // is just `_size > 0` and would stay true until reboot - locking BOTH update
+  // paths with 409 and taking MQTT offline with them (mqttLoop watches it).
+  if (close && s.stream && Update.isRunning()) Update.abort();
   if (close) {
     s.cli.stop();
     s.cli = WiFiClient();
@@ -82,9 +134,20 @@ static void resetSlot(HttpSlot &s, bool close) {
   s.contentLen = 0;
   s.headDone = false;
   s.stream = false;
+  s.reqAt = 0;
+  s.sending = false;
+  s.txHead = "";
+  s.txBody = "";
+  s.txMem = nullptr;
+  s.txLen = 0;
+  s.txPos = 0;
 }
 
-// ---------------- response helpers ----------------
+// ---------------- response plumbing ----------------
+// Handlers only QUEUE a response; serviceSlot() pushes it to the socket from
+// then on (txPump). Two body flavours: a String that is moved into the slot,
+// or static/PROGMEM memory that is referenced, not copied - the ~48 KB page
+// never passes through the heap.
 
 static const char *statusText(int code) {
   switch (code) {
@@ -93,6 +156,7 @@ static const char *statusText(int code) {
     case 302: return "Found";
     case 400: return "Bad Request";
     case 404: return "Not Found";
+    case 408: return "Request Timeout";
     case 409: return "Conflict";
     case 413: return "Payload Too Large";
     case 431: return "Request Header Fields Too Large";
@@ -101,11 +165,144 @@ static const char *statusText(int code) {
   }
 }
 
-// blocking write of the whole buffer; false when the client died
+static String responseHead(int code, const char *type, size_t len, bool keepAlive,
+                           const char *cache, const char *extraHeader) {
+  String h = "HTTP/1.1 ";
+  h += code;
+  h += ' ';
+  h += statusText(code);
+  h += "\r\nContent-Type: ";
+  h += type;
+  h += "\r\nContent-Length: ";
+  h += (unsigned)len;
+  h += "\r\nConnection: ";
+  h += keepAlive ? "keep-alive" : "close";
+  h += "\r\nCache-Control: ";
+  h += cache;
+  h += "\r\n";
+  if (extraHeader) h += extraHeader;
+  h += "\r\n";
+  return h;
+}
+
+// body must outlive the transfer: static / PROGMEM storage only
+static void respondMem(HttpSlot &s, int code, const char *type, const uint8_t *body,
+                       size_t len, const char *cache = "no-store",
+                       const char *extraHeader = nullptr) {
+  s.txHead = responseHead(code, type, len, s.keepAlive, cache, extraHeader);
+  s.txBody = "";
+  s.txMem = body;
+  s.txLen = len;
+  s.txPos = 0;
+  s.txProgressAt = millis();
+  s.sending = true;
+}
+
+static void respondStr(HttpSlot &s, int code, const char *type, String body,
+                       const char *cache = "no-store", const char *extraHeader = nullptr) {
+  size_t len = body.length();
+  s.txHead = responseHead(code, type, len, s.keepAlive, cache, extraHeader);
+  s.txBody = std::move(body);
+  s.txMem = nullptr;
+  s.txLen = len;
+  s.txPos = 0;
+  s.txProgressAt = millis();
+  s.sending = true;
+}
+
+// a status line + headers the caller built itself, and no body (304)
+static void respondHead(HttpSlot &s, String head) {
+  s.txHead = std::move(head);
+  s.txBody = "";
+  s.txMem = nullptr;
+  s.txLen = 0;
+  s.txPos = 0;
+  s.txProgressAt = millis();
+  s.sending = true;
+}
+
+static void sendJson(HttpSlot &s, int code, String body) {
+  respondStr(s, code, "application/json", std::move(body));
+}
+
+// A JSON string literal, whatever the text: quotes, backslashes and control
+// characters are escaped. The text is not always a literal of ours -
+// Update.errorString() reaches this too, and one unescaped quote used to turn
+// the whole error document into something JSON.parse() rejects.
+static String jsonEscaped(const char *s) {
+  String out;
+  if (!s) return out;
+  for (; *s; s++) {
+    unsigned char c = (unsigned char)*s;
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += (char)c;
+    } else if (c < 0x20) {
+      char b[7];
+      snprintf(b, sizeof(b), "\\u%04x", c);
+      out += b;
+    } else {
+      out += (char)c;
+    }
+  }
+  return out;
+}
+
+static void sendErr(HttpSlot &s, int code, const char *msg) {
+  sendJson(s, code, String("{\"error\":\"") + jsonEscaped(msg) + "\"");
+}
+
+static void sendRedirect(HttpSlot &s, const String &to) {
+  String loc = "Location: " + to + "\r\n";
+  respondStr(s, 302, "text/plain", String(), "no-store", loc.c_str());
+}
+
+// Hand the queued response to the socket; true once everything is in.
+// WiFiClient::write() is non-blocking (MSG_DONTWAIT) - 0 means the send
+// buffer is full: come back on a later pass, never spin here.
+static bool txPump(HttpSlot &s) {
+  const size_t headLen = s.txHead.length(), total = headLen + s.txLen;
+  while (s.txPos < total) {
+    const uint8_t *p;
+    size_t n;
+    if (s.txPos < headLen) {
+      p = (const uint8_t *)s.txHead.c_str() + s.txPos;
+      n = headLen - s.txPos;
+    } else {
+      p = (s.txMem ? s.txMem : (const uint8_t *)s.txBody.c_str()) + (s.txPos - headLen);
+      n = total - s.txPos;
+    }
+    if (n > TX_CHUNK) n = TX_CHUNK;
+    size_t w = s.cli.write(p, n);
+    if (w == 0) return false;         // socket full
+    s.txPos += w;
+    s.txProgressAt = millis();
+    if (w < n) return false;          // partial write: the buffer is full now
+  }
+  return true;
+}
+
+// one pass of response service for a slot with something queued: push what
+// the socket takes; recycle the slot when done, drop it when stalled
+static void txService(HttpSlot &s) {
+  if (txPump(s)) {
+    bool ka = s.keepAlive;
+    resetSlot(s, !ka);
+  } else if (millis() - s.txProgressAt > TX_STALL_MS) {
+    resetSlot(s, true);
+  }
+}
+
+// The one remaining blocking writer: the legacy LittleFS fallback in
+// serveIndex() streams a file it cannot reference by pointer. It only runs
+// on a hand-built firmware without the embedded page.
 static bool writeAll(WiFiClient &cli, const uint8_t *d, size_t n) {
   size_t off = 0;
   uint32_t stall = millis();
   while (off < n) {
+    // the loop task is subscribed to the task watchdog (setup()): a slow
+    // peer must not turn this blocking writer into a watchdog reset
+    esp_task_wdt_reset();
     if (!cli.connected()) return false;
     size_t w = cli.write(d + off, n - off);
     if (w) {
@@ -118,47 +315,6 @@ static bool writeAll(WiFiClient &cli, const uint8_t *d, size_t n) {
     }
   }
   return true;
-}
-
-static bool respond(HttpSlot &s, int code, const char *type, const uint8_t *body,
-                    size_t len, const char *cache = "no-store",
-                    const char *extraHeader = nullptr) {
-  String h = "HTTP/1.1 ";
-  h += code;
-  h += ' ';
-  h += statusText(code);
-  h += "\r\nContent-Type: ";
-  h += type;
-  h += "\r\nContent-Length: ";
-  h += (unsigned)len;
-  h += "\r\nConnection: ";
-  h += s.keepAlive ? "keep-alive" : "close";
-  h += "\r\nCache-Control: ";
-  h += cache;
-  h += "\r\n";
-  if (extraHeader) h += extraHeader;
-  h += "\r\n";
-  if (!writeAll(s.cli, (const uint8_t *)h.c_str(), h.length())) return false;
-  if (body && len && !writeAll(s.cli, body, len)) return false;
-  return true;
-}
-
-static bool respondStr(HttpSlot &s, int code, const char *type, const String &b,
-                       const char *cache = "no-store") {
-  return respond(s, code, type, (const uint8_t *)b.c_str(), b.length(), cache);
-}
-
-static bool sendJson(HttpSlot &s, int code, const String &b) {
-  return respondStr(s, code, "application/json", b);
-}
-
-static bool sendErr(HttpSlot &s, int code, const char *msg) {
-  return sendJson(s, code, String("{\"error\":\"") + msg + "\"}");
-}
-
-static bool sendRedirect(HttpSlot &s, const String &to) {
-  String loc = "Location: " + to + "\r\n";
-  return respond(s, 302, "text/plain", nullptr, 0, "no-store", loc.c_str());
 }
 
 static String queryParam(const String &q, const char *name) {
@@ -235,10 +391,6 @@ static bool parseAddr(const String &s, uint8_t &out) {
   return false;
 }
 
-static String bodyStr(HttpSlot &s) {
-  return String((const char *)s.body, s.bodyLen);
-}
-
 // ---------------- json ----------------
 
 static void fillStatus(JsonDocument &d) {
@@ -287,6 +439,12 @@ static void fillStatus(JsonDocument &d) {
   d["anim"] = settings.anim;
   d["animOn"] = settings.animOn;
   d["brightness"] = settings.brightness;
+  // HA-side edits (MQTT) land here: without these the page's next save
+  // shipped the whole cfg with the OLD speed/color/colorRandom and
+  // reverted them (syncCfgFromStatus pulls these into cfg)
+  d["speed"] = settings.speed;
+  d["colorRandom"] = settings.colorRandom;
+  d["color"] = settings.colorHex();  // the same "#RRGGBB" the cfg carries
   {
     JsonArray ma = d["displayModes"].to<JsonArray>();
     ma.add(dispModeStr(settings.displayMode[0]));
@@ -336,232 +494,25 @@ static void fillStatus(JsonDocument &d) {
   for (int i = 0; i < NUM_ANIMS; i++) an.add(ledsAnimName(i));
 }
 
-static void fillConfig(JsonDocument &d) {
-  d["panels"] = settings.panels;
-  d["reverse"] = settings.reverse;
-  d["brightness"] = settings.brightness;
-  d["speed"] = settings.speed;
-  d["anim"] = settings.anim;
-  d["animOn"] = settings.animOn;
-  d["scope"] = (settings.scope == Scope::Panel) ? "panel" : "chain";
-  d["color"] = settings.colorHex();
-  d["colorRandom"] = settings.colorRandom;
-  d["order"] = settings.order;
-  d["powerMa"] = settings.powerMa;
-  d["addonPower"] = settings.addonPower;
-  d["gpio0"]["mode"] = gpioModeStr(settings.gpio0.mode);
-  d["gpio0"]["value"] = settings.gpio0.value;
-  d["gpio1"]["mode"] = gpioModeStr(settings.gpio1.mode);
-  d["gpio1"]["value"] = settings.gpio1.value;
-  JsonArray ma = d["displayModes"].to<JsonArray>();
-  ma.add(dispModeStr(settings.displayMode[0]));
-  ma.add(dispModeStr(settings.displayMode[1]));
-  JsonArray dr = d["drivers"].to<JsonArray>();
-  dr.add(settings.driver[0]);
-  dr.add(settings.driver[1]);
-  JsonArray fa = d["flips"].to<JsonArray>();
-  fa.add(settings.flip[0]);
-  fa.add(settings.flip[1]);
-  JsonArray apa = d["animPresets"].to<JsonArray>();
-  apa.add(animPresetStr(settings.animPreset[0]));
-  apa.add(animPresetStr(settings.animPreset[1]));
-  JsonArray ba = d["btns"].to<JsonArray>();
-  for (int i = 0; i < BTN_SLOTS; i++) ba.add(btnActionStr(settings.btnAct[i]));
-  d["tempOffset"] = settings.tempOffset;
-  d["histStepMin"] = settings.histStepMin;
-  {
-    JsonArray sa = d["sched"].to<JsonArray>();
-    for (int i = 0; i < MAX_SCHED_RULES; i++) {
-      const SchedRule &r = settings.sched[i];
-      if (!r.used) continue;
-      JsonObject o = sa.add<JsonObject>();
-      o["on"] = r.on;
-      o["days"] = r.days;
-      o["h"] = r.hour;
-      o["m"] = r.minute;
-      o["act"] = r.enable;
-      o["dur"] = r.durationMin;
-      o["tgt"] = r.target ? "power" : "light";
-    }
-  }
-  d["hostname"] = settings.hostname;
-  d["tz"] = settings.tz;
-  d["theme"] = settings.theme;
-  d["mqttEnable"] = settings.mqttEnable;
-  d["mqttHost"] = settings.mqttHost;
-  d["mqttPort"] = settings.mqttPort;
-  d["mqttUser"] = settings.mqttUser;
-  // mqttPass is DELIBERATELY not returned: the GET goes to anyone on the
-  // LAN unauthenticated. applyConfig treats an empty/absent password as
-  // "keep the stored one" (see there), so the UI never needs it back.
-}
-
 static String docStr(JsonDocument &d) {
   String out;
   serializeJson(d, out);
   return out;
 }
 
-static bool applyConfig(JsonDocument &d) {
-  Settings &s = settings;
-  bool reboot = false;
-
-  if (d["panels"].is<int>()) s.panels = constrain((int)d["panels"], 1, MAX_PANELS);
-  if (d["reverse"].is<bool>()) s.reverse = d["reverse"].as<bool>();
-  if (d["brightness"].is<int>()) s.brightness = constrain((int)d["brightness"], 0, 255);
-  if (d["speed"].is<int>()) s.speed = constrain((int)d["speed"], 0, 100);
-  if (d["anim"].is<int>()) s.anim = constrain((int)d["anim"], 0, NUM_ANIMS - 1);
-  if (d["animOn"].is<bool>()) s.animOn = d["animOn"].as<bool>();
-  if (d["scope"].is<const char *>())
-    s.scope = (String(d["scope"].as<const char *>()) == "chain") ? Scope::Chain
-                                                                 : Scope::Panel;
-  if (d["color"].is<const char *>()) s.setColorHex(d["color"].as<String>());
-  if (d["colorRandom"].is<bool>()) s.colorRandom = d["colorRandom"].as<bool>();
-  if (d["order"].is<const char *>()) s.order = d["order"].as<String>();
-  if (d["powerMa"].is<int>()) s.powerMa = constrain((int)d["powerMa"], 0, 20000);
-  if (d["addonPower"].is<bool>()) {
-    s.addonPower = d["addonPower"].as<bool>();
-    applyEffects |= EFF_PINS;  // power rail pin
-  }
-
-  if (d["gpio0"].is<JsonObjectConst>()) {
-    JsonObjectConst g = d["gpio0"];
-    if (g["mode"].is<const char *>()) s.gpio0.mode = gpioModeFromStr(g["mode"].as<String>());
-    if (g["value"].is<int>()) s.gpio0.value = g["value"] ? 1 : 0;
-    applyEffects |= EFF_PINS;
-  }
-  if (d["gpio1"].is<JsonObjectConst>()) {
-    JsonObjectConst g = d["gpio1"];
-    if (g["mode"].is<const char *>()) s.gpio1.mode = gpioModeFromStr(g["mode"].as<String>());
-    if (g["value"].is<int>()) s.gpio1.value = g["value"] ? 1 : 0;
-    applyEffects |= EFF_PINS;
-  }
-
-  if (d["displayModes"].is<JsonArray>()) {
-    JsonArray ma = d["displayModes"].as<JsonArray>();
-    if (ma.size() > 0) s.displayMode[0] = dispModeFromStr(String(ma[0] | "info"));
-    if (ma.size() > 1) s.displayMode[1] = dispModeFromStr(String(ma[1] | "info"));
-  } else if (d["displayMode"].is<const char *>()) {
-    DispMode m = dispModeFromStr(d["displayMode"].as<String>());
-    s.displayMode[0] = s.displayMode[1] = m;
-  }
-
-  bool drvChanged = false;
-  if (d["drivers"].is<JsonArray>()) {
-    JsonArray dr = d["drivers"].as<JsonArray>();
-    for (int i = 0; i < 2 && i < (int)dr.size(); i++) {
-      String drv = String(dr[i] | "ssd1306");
-      if (drv == "ssd1306" || drv == "sh1106") {
-        drvChanged |= (drv != s.driver[i]);
-        s.driver[i] = drv;
-      }
-    }
-  } else if (d["driver"].is<const char *>()) {
-    String drv = d["driver"].as<String>();
-    if (drv == "ssd1306" || drv == "sh1106") {
-      drvChanged = (drv != s.driver[0]) || (drv != s.driver[1]);
-      s.driver[0] = s.driver[1] = drv;
-    }
-  }
-  if (drvChanged) applyEffects |= EFF_DRV;
-
-  if (d["btns"].is<JsonArray>()) {
-    JsonArray ba = d["btns"].as<JsonArray>();
-    for (int i = 0; i < BTN_SLOTS && i < (int)ba.size(); i++)
-      s.btnAct[i] = btnActionFromStr(String(ba[i] | ""), s.btnAct[i]);
-  }
-
-  if (d["animPresets"].is<JsonArray>()) {
-    JsonArray apa = d["animPresets"].as<JsonArray>();
-    if (apa.size() > 0) s.animPreset[0] = animPresetFromStr(String(apa[0] | "offzone2024"));
-    if (apa.size() > 1) s.animPreset[1] = animPresetFromStr(String(apa[1] | "offzone2024"));
-  }
-
-  if (d["flips"].is<JsonArray>()) {
-    JsonArray fa = d["flips"].as<JsonArray>();
-    bool changed = false;
-    if (fa.size() > 0) {
-      bool v = fa[0] | false;
-      changed |= (v != s.flip[0]);
-      s.flip[0] = v;
-    }
-    if (fa.size() > 1) {
-      bool v = fa[1] | false;
-      changed |= (v != s.flip[1]);
-      s.flip[1] = v;
-    }
-    if (changed) applyEffects |= EFF_FLIP;
-  }
-  if (d["tempOffset"].is<float>() || d["tempOffset"].is<int>())
-    s.tempOffset = constrain((float)d["tempOffset"].as<float>(), -15.0f, 15.0f);
-  if (d["histStepMin"].is<int>())
-    s.histStepMin = (uint8_t)constrain((int)d["histStepMin"], 1, 30);  // sanitize() snaps to a valid step
-  if (d["sched"].is<JsonArray>()) {
-    // the UI sends the full live list — free slots first, then fill in order
-    for (int i = 0; i < MAX_SCHED_RULES; i++) s.sched[i] = SchedRule();
-    JsonArray sa = d["sched"].as<JsonArray>();
-    int k = 0;
-    for (int i = 0; i < (int)sa.size() && k < MAX_SCHED_RULES; i++) {
-      JsonObjectConst o = sa[i];
-      if (o.isNull()) continue;
-      SchedRule &r = s.sched[k++];
-      r.used = true;
-      if (o["on"].is<bool>()) r.on = o["on"].as<bool>();
-      if (o["days"].is<int>()) r.days = (uint8_t)constrain((int)o["days"], 0, 127);
-      if (o["h"].is<int>()) r.hour = (uint8_t)constrain((int)o["h"], 0, 23);
-      if (o["m"].is<int>()) r.minute = (uint8_t)constrain((int)o["m"], 0, 59);
-      if (o["act"].is<bool>()) r.enable = o["act"].as<bool>();
-      if (o["dur"].is<int>()) r.durationMin = (uint16_t)constrain((int)o["dur"], 0, 1440);
-      if (o["tgt"].is<const char *>())
-        r.target = String(o["tgt"].as<const char *>()) == "power" ? 1 : 0;
-    }
-  }
-  if (d["tz"].is<const char *>()) s.tz = d["tz"].as<String>();  // sanitized below
-  if (d["theme"].is<const char *>()) s.theme = d["theme"].as<String>();
-
-  bool mqttChanged = false;
-  if (d["mqttEnable"].is<bool>()) {
-    mqttChanged |= (s.mqttEnable != d["mqttEnable"].as<bool>());
-    s.mqttEnable = d["mqttEnable"].as<bool>();
-  }
-  if (d["mqttHost"].is<const char *>()) {
-    mqttChanged |= (s.mqttHost != d["mqttHost"].as<String>());
-    s.mqttHost = d["mqttHost"].as<String>();
-  }
-  if (d["mqttPort"].is<int>()) {
-    int port = constrain((int)d["mqttPort"], 1, 65535);
-    mqttChanged |= (port != (int)s.mqttPort);
-    s.mqttPort = (uint16_t)port;
-  }
-  if (d["mqttUser"].is<const char *>()) {
-    mqttChanged |= (s.mqttUser != d["mqttUser"].as<String>());
-    s.mqttUser = d["mqttUser"].as<String>();
-  }
-  if (d["mqttPass"].is<const char *>()) {
-    // "empty = keep the stored one" contract: GET /api/config does not
-    // return the password, so an untouched (blank) UI field must not wipe
-    // it. To drop the password, disable MQTT or factory-reset.
-    String mp = d["mqttPass"].as<String>();
-    if (mp.length()) {
-      mqttChanged |= (s.mqttPass != mp);
-      s.mqttPass = mp;
-    }
-  }
-  // sanitize() above may still flip mqttEnable (empty host) — compare against
-  // the pre-sanitize state via the captured flags, they only say "touched"
-
-  if (d["hostname"].is<const char *>()) {
-    String old = s.hostname;
-    s.hostname = d["hostname"].as<String>();
-    s.sanitize();  // cosmetic edits (case, bad chars) must not force a reboot
-    if (s.hostname != old) reboot = true;
-  }
-
-  s.sanitize();
-  s.save();
+static bool applyConfig(JsonVariantConst d) {
+  // Which fields exist - types, ranges, legacy keys, "empty password keeps
+  // the stored one" - is Settings' business (Settings::fromJson, the same
+  // schema the NVS blob uses). Here the result is only turned into effects.
+  SettingsImpact imp;
+  settings.fromJson(d, true, imp);
+  settings.sanitize();
+  settings.save();
   applyEffects |= EFF_PINS | EFF_LEDS;  // cheap, idempotent
-  if (mqttChanged) mqttRestart();  // reconnect with the new broker config
-  return reboot;
+  if (imp.driver) applyEffects |= EFF_DRV;
+  if (imp.flip) applyEffects |= EFF_FLIP;
+  if (imp.mqtt) mqttRestart();  // reconnect with the new broker config
+  return imp.hostname;
 }
 
 // ---------------- handlers ----------------
@@ -574,17 +525,17 @@ static void handleStatus(HttpSlot &s) {
 
 static void handleConfigGet(HttpSlot &s) {
   JsonDocument d;
-  fillConfig(d);
+  settings.toJson(d.to<JsonObject>(), true);  // the API copy: without mqttPass
   sendJson(s, 200, docStr(d));
 }
 
 static void handleConfigPost(HttpSlot &s) {
   JsonDocument d;
-  if (deserializeJson(d, bodyStr(s))) {
+  if (deserializeJson(d, s.body, s.bodyLen)) {
     sendErr(s, 400, "bad json");
     return;
   }
-  bool reboot = applyConfig(d);
+  bool reboot = applyConfig(d.as<JsonVariantConst>());
   sendJson(s, 200, reboot ? "{\"ok\":true,\"reboot\":true}" : "{\"ok\":true}");
   if (reboot) scheduleRestart();
 }
@@ -606,8 +557,13 @@ static void handleMqttPass(HttpSlot &s) {
 // Async scan: the first request starts it, polling requests collect the
 // result. (Everything runs in the same loop, the async scan just keeps
 // the radio sweeping in the background instead of blocking us.)
-static bool scanStarted = false;
-static uint32_t scanAt = 0;  // when the scan was kicked off
+// scanStarted/scanAt are read by the mDNS WATCHDOG TASK through
+// webScanRecent() while webLoop writes them - atomics, like everything
+// that crosses a task border (see net.cpp failCount & co). Relaxed is
+// enough: a torn read costs one stale "recent" verdict, no other state
+// is published through them.
+static std::atomic<bool> scanStarted{false};
+static std::atomic<uint32_t> scanAt{0};  // when the scan was kicked off
 
 #define SCAN_STALE_MS 30000UL  // result uncollected this long = garbage
 
@@ -616,18 +572,32 @@ bool webScanRecent() {
   // still be hopping channels. The core's SCANNING bit times out after
   // max_ms_per_chan*20 while the driver keeps scanning — net.cpp's mDNS
   // watchdog needs a source of truth that does not lie.
-  return scanStarted && millis() - scanAt < SCAN_STALE_MS;
+  return scanStarted.load(std::memory_order_relaxed) &&
+         millis() - scanAt.load(std::memory_order_relaxed) < SCAN_STALE_MS;
 }
 
 static void handleNetworks(HttpSlot &s) {
   if (!scanStarted) {
+    // the reconnect fallback may own the radio with ITS scan right now
+    // (net.cpp): a scan start would bounce off it, and collecting or
+    // deleting that result from under it wastes the attempt - answer
+    // "busy" and start ours on a later poll
+    if (netDirectedScanning()) {
+      sendJson(s, 202, "{\"scanning\":true}");
+      return;
+    }
     // show_hidden=true: hidden APs surface as records with an empty SSID,
     // otherwise the driver drops them and the "Скрытая сеть" row never
     // appears no matter what the handler does with them.
     // 120 ms/channel keeps an idle-radio scan at ~2 s.
-    WiFi.scanNetworks(true, true, false, 120);
-    scanStarted = true;
-    scanAt = millis();
+    // The RETURN CODE matters: WIFI_SCAN_RUNNING = the driver took it.
+    // A refused start (< 0, driver busy) must NOT latch scanStarted -
+    // otherwise /api/networks answers "scanning" for the whole 30 s
+    // window; without the latch the next poll retries the start at once.
+    if (WiFi.scanNetworks(true, true, false, 120) == WIFI_SCAN_RUNNING) {
+      scanStarted = true;
+      scanAt = millis();
+    }
     sendJson(s, 202, "{\"scanning\":true}");
     return;
   }
@@ -636,7 +606,7 @@ static void handleNetworks(HttpSlot &s) {
   if (st == WIFI_SCAN_RUNNING) {
     // a wedged scan must not leave the page polling "scanning" forever
     if (stale) {
-      WiFi.scanDelete();
+      if (!netDirectedScanning()) WiFi.scanDelete();  // not ours to delete
       scanStarted = false;
     }
     sendJson(s, 202, "{\"scanning\":true}");
@@ -735,7 +705,7 @@ static void handleNetworks(HttpSlot &s) {
 
 static void handleWifiPost(HttpSlot &s) {
   JsonDocument d;
-  if (deserializeJson(d, bodyStr(s))) {
+  if (deserializeJson(d, s.body, s.bodyLen)) {
     sendErr(s, 400, "bad json");
     return;
   }
@@ -767,7 +737,7 @@ static void handleWifiPost(HttpSlot &s) {
 }
 
 static void handleWifiForget(HttpSlot &s) {
-  settings.clearWifi();
+  settings.clearWifi("web");
   sendJson(s, 200, "{\"ok\":true,\"msg\":\"Сеть забыта\"}");
   scheduleRestart(700);
 }
@@ -794,7 +764,7 @@ static void handleImageGet(HttpSlot &s) {
 
 static void handleImagePost(HttpSlot &s) {
   JsonDocument d;
-  if (deserializeJson(d, bodyStr(s))) {
+  if (deserializeJson(d, s.body, s.bodyLen)) {
     sendErr(s, 400, "bad json");
     return;
   }
@@ -855,6 +825,7 @@ static void handleSensorHistory(HttpSlot &s) {
 }
 
 static void handleFactory(HttpSlot &s) {
+  mqttCancelSave();  // first: a deferred MQTT save must not outlive the wipe
   settings.factoryReset();  // wipes NVS AND the RAM copy (see impl)
   sensorHistClear();  // same for the history ring (flush runs pre-restart)
   LittleFS.remove("/img_3c.xbm");  // legacy images (pre-NVS firmware)
@@ -912,11 +883,28 @@ static void handleOtaStatus(HttpSlot &s) {
 // case-insensitive, so scan a lowercased copy; the hex etag is unique
 // enough that a substring match after the header name cannot false-positive.
 static bool etagMatches(HttpSlot &s, uint32_t etag) {
+  // Header names are case-insensitive (lowercased copy), and the HEADER is
+  // found by its own line start - not as a substring of some other value.
+  // Its value is a list of entity tags (or *): a WHOLE tag is compared,
+  // quotes included. A substring search used to do the job here.
   String h = s.head;
   h.toLowerCase();
-  int p = h.indexOf("if-none-match:");
+  int p = h.indexOf("\nif-none-match:");
   if (p < 0) return false;
-  return h.indexOf(String(etag, 16), p) >= 0;
+  p += 15;
+  int e = h.indexOf("\r\n", p);
+  String v = (e < 0) ? h.substring(p) : h.substring(p, e);
+  const String want = "\"" + String(etag, 16) + "\"";
+  int pos = 0;
+  for (;;) {
+    int c = v.indexOf(',', pos);
+    String item = (c < 0) ? v.substring(pos) : v.substring(pos, c);
+    item.trim();
+    if (item.startsWith("w/")) item = item.substring(2);  // If-None-Match compares weakly
+    if (item == "*" || item == want) return true;
+    if (c < 0) return false;
+    pos = c + 1;
+  }
 }
 
 static void serveIndex(HttpSlot &s) {
@@ -934,13 +922,14 @@ static void serveIndex(HttpSlot &s) {
       String h = "HTTP/1.1 304 Not Modified\r\nETag: \"" + String(etag, 16) +
                  "\"\r\nCache-Control: no-cache\r\nConnection: " +
                  String(s.keepAlive ? "keep-alive" : "close") + "\r\n\r\n";
-      writeAll(s.cli, (const uint8_t *)h.c_str(), h.length());
+      respondHead(s, std::move(h));
       return;
     }
     // embedded (gzip) page: OTA updates it together with the firmware
-    String extra = "Content-Encoding: gzip\r\nETag: \"" + String(etag, 16) + "\"\r\n";
-    respond(s, 200, "text/html; charset=utf-8", (const uint8_t *)INDEX_HTML_GZ,
-            INDEX_HTML_GZ_LEN, "no-cache", extra.c_str());
+    String extra = String(INDEX_SECURITY_HEADERS) + "Content-Encoding: gzip\r\nETag: \"" +
+                   String(etag, 16) + "\"\r\n";
+    respondMem(s, 200, "text/html; charset=utf-8", INDEX_HTML_GZ, INDEX_HTML_GZ_LEN,
+               "no-cache", extra.c_str());
     return;
   }
   // fallback for a hand-built firmware without the embedded page
@@ -951,7 +940,7 @@ static void serveIndex(HttpSlot &s) {
       String h = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
                  "Content-Length: " + String((unsigned)len) +
                  "\r\nConnection: " + String(s.keepAlive ? "keep-alive" : "close") +
-                 "\r\nCache-Control: no-cache\r\n\r\n";
+                 "\r\nCache-Control: no-cache\r\n" INDEX_SECURITY_HEADERS "\r\n";
       if (writeAll(s.cli, (const uint8_t *)h.c_str(), h.length())) {
         uint8_t buf[1024];
         while (len) {
@@ -972,8 +961,7 @@ static void serveFavicon(HttpSlot &s) {
     sendErr(s, 404, "no favicon");
     return;
   }
-  respond(s, 200, "image/svg+xml", (const uint8_t *)FAVICON_SVG, FAVICON_SVG_LEN,
-          "max-age=86400");
+  respondMem(s, 200, "image/svg+xml", FAVICON_SVG, FAVICON_SVG_LEN, "max-age=86400");
 }
 
 static void handleNotFound(HttpSlot &s) {
@@ -982,7 +970,7 @@ static void handleNotFound(HttpSlot &s) {
     sendRedirect(s, String("http://") + WiFi.softAPIP().toString() + "/");
     return;
   }
-  if (s.method == "GET" && !s.path.startsWith("/api/")) {
+  if ((s.method == "GET" || s.method == "HEAD") && !s.path.startsWith("/api/")) {
     serveIndex(s);
     return;
   }
@@ -1040,8 +1028,9 @@ static bool parseHead(HttpSlot &s) {
 }
 
 static void dispatch(HttpSlot &s) {
-  bool get = (s.method == "GET"), post = (s.method == "POST"),
-       del = (s.method == "DELETE");
+  // HEAD is routed like GET; dispatchAndSend() strips the body afterwards
+  bool get = (s.method == "GET" || s.method == "HEAD"),
+        post = (s.method == "POST"), del = (s.method == "DELETE");
   const String &p = s.path;
 
   if (get && p == "/") return (void)serveIndex(s);
@@ -1065,8 +1054,23 @@ static void dispatch(HttpSlot &s) {
   handleNotFound(s);
 }
 
-// POST /api/upload — the firmware .bin as a RAW body (no multipart): the
+// Build the response and start pushing it. HEAD gets exactly the headers a
+// GET would send - same status line, same Content-Length - and never a body
+// (RFC 9110 §9.3.2); it used to be answered with a 404.
+static void dispatchAndSend(HttpSlot &s) {
+  dispatch(s);
+  if (s.method == "HEAD" && s.sending && s.txLen) {
+    s.txBody = "";
+    s.txMem = nullptr;
+    s.txLen = 0;
+  }
+  txService(s);  // push the response; recycles the slot once it is out
+}
+
+// POST /api/update - the firmware .bin as a RAW body (no multipart): the
 // bytes are streamed straight into the inactive OTA slot as they arrive.
+// Returns false with the error response already QUEUED (the caller delivers
+// it and closes).
 static bool startUpdateStream(HttpSlot &s) {
   if (otaDownloadActive() || Update.isRunning()) {
     sendErr(s, 409, "another update is in progress");
@@ -1074,6 +1078,12 @@ static bool startUpdateStream(HttpSlot &s) {
   }
   if (!s.contentLen) {
     sendErr(s, 400, "empty body");
+    return false;
+  }
+  uint32_t left;
+  if (otaOnProbation(left)) {  // a fresh image is on probation: refused before a byte is taken
+    String m = String(F("the device is still verifying the current firmware, retry in ")) + (unsigned)left + F(" s");
+    sendErr(s, 409, m.c_str());
     return false;
   }
   if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
@@ -1105,20 +1115,36 @@ static void serviceSlot(HttpSlot &s) {
     return;
   }
 
+  // A response is in flight: feed the socket. Nothing else happens on this
+  // slot until it is out (a pipelined request just waits in the socket).
+  if (s.sending) {
+    txService(s);
+    return;
+  }
+
   uint32_t now = millis();
   int avail = s.cli.available();
+
+  // Absolute deadlines, on top of the per-byte activity ones below (those
+  // only ever saw "progress"): a head or a regular body that has not arrived
+  // by now belongs to a peer feeding one byte at a time - it does not get to
+  // keep a slot for ever. The OTA upload has its own stall logic.
+  if (s.reqAt && !s.stream && now - s.reqAt > (s.headDone ? REQ_MAX_MS : HEAD_MAX_MS)) {
+    s.keepAlive = false;
+    sendErr(s, 408, "request timeout");
+    txService(s);
+    return;
+  }
   if (!avail) {
     if (s.contentLen) {  // mid-request: waiting for the body to arrive
-      if (now - s.lastActivity > BODY_STALL_MS) {
-        if (s.stream && Update.isRunning()) Update.end(false);
-        resetSlot(s, true);
-      }
+      if (now - s.lastActivity > BODY_STALL_MS) resetSlot(s, true);
     } else if (now - s.lastActivity > KEEPALIVE_IDLE_MS) {  // idle keep-alive
       resetSlot(s, true);
     }
     return;
   }
   s.lastActivity = now;
+  if (!s.reqAt) s.reqAt = now;  // the first byte of this request
 
   if (!s.headDone) {
     while (s.cli.available()) {
@@ -1131,7 +1157,7 @@ static void serviceSlot(HttpSlot &s) {
       if (s.head.length() > REQ_HEAD_MAX) {
         s.keepAlive = false;
         sendErr(s, 431, "headers too large");
-        resetSlot(s, true);
+        txService(s);
         return;
       }
     }
@@ -1139,22 +1165,24 @@ static void serviceSlot(HttpSlot &s) {
     if (!parseHead(s)) {
       s.keepAlive = false;
       sendErr(s, 400, "bad request");
-      resetSlot(s, true);
+      txService(s);
       return;
     }
     if (s.method == "POST" && s.path == "/api/update") {
-      if (!startUpdateStream(s)) resetSlot(s, true);
+      if (!startUpdateStream(s)) {
+        s.keepAlive = false;
+        txService(s);
+      }
       return;  // body bytes are streamed on the next passes
     }
     if (s.contentLen > BODY_MAX) {
       s.keepAlive = false;
       sendErr(s, 413, "too large");
-      resetSlot(s, true);
+      txService(s);
       return;
     }
     if (!s.contentLen) {
-      dispatch(s);
-      resetSlot(s, !s.keepAlive);
+      dispatchAndSend(s);
       return;
     }
     return;  // body arrives on the next passes
@@ -1162,29 +1190,33 @@ static void serviceSlot(HttpSlot &s) {
 
   if (s.stream) {  // /api/update: bytes go straight into the OTA slot
     uint8_t buf[1024];
-    while (s.cli.available()) {
+    bool done = false;
+    while (!done && s.cli.available()) {
       int n = s.cli.read(buf, sizeof(buf));
       if (n <= 0) break;
       if (!s.bodyLen && buf[0] != 0xE9) {
         // not an ESP image (magic byte): reject before burning the slot
         Update.end(false);
         sendErr(s, 400, "not a firmware image");
-        resetSlot(s, true);
-        return;
-      }
-      if (Update.write(buf, n) != (size_t)n) {
+        done = true;
+      } else if (Update.write(buf, n) != (size_t)n) {
         Update.printError(Serial);
+        // end(false) is a no-op after a write error: it keeps the message
+        // that errorString() reports below
         Update.end(false);
         sendErr(s, 500, Update.errorString());
-        resetSlot(s, true);
-        return;
+        done = true;
+      } else {
+        s.bodyLen += n;
+        if (s.contentLen && s.bodyLen >= s.contentLen) {
+          finishUpdateStream(s);
+          done = true;
+        }
       }
-      s.bodyLen += n;
-      if (s.contentLen && s.bodyLen >= s.contentLen) break;
     }
-    if (s.contentLen && s.bodyLen >= s.contentLen) {
-      finishUpdateStream(s);
-      resetSlot(s, true);  // device reboots anyway
+    if (done) {
+      s.keepAlive = false;
+      txService(s);  // deliver the verdict, then close: the device reboots anyway
     }
     return;
   }
@@ -1196,10 +1228,7 @@ static void serviceSlot(HttpSlot &s) {
     if (n <= 0) break;
     s.bodyLen += n;
   }
-  if (s.bodyLen >= s.contentLen) {
-    dispatch(s);
-    resetSlot(s, !s.keepAlive);
-  }
+  if (s.bodyLen >= s.contentLen) dispatchAndSend(s);
 }
 
 void webBegin() {
@@ -1209,8 +1238,10 @@ void webBegin() {
 
 void webLoop() {
   // accept new clients into free slots. NOTE: never assign slot[i] =
-  // HttpSlot() here — that would materialize an ~8 KB temporary on the
-  // loopTask stack (8 KB by default) and blow it on the first client.
+  // HttpSlot() here - that would materialize a whole temporary on the
+  // loopTask stack (16 KB here) just to throw it away, body buffer
+  // included: ~4 KB now, half the stack back when BODY_MAX was 8 KB.
+  // resetSlot() clears in place.
   while (http.hasClient()) {
     bool placed = false;
     for (int i = 0; i < HTTP_MAX_CLIENTS && !placed; i++) {
@@ -1255,7 +1286,9 @@ void webLoop() {
   // signed diff: correct across millis() overflow (49 days)
   if (restartAt && (int32_t)(millis() - restartAt) >= 0) {
     restartAt = 0;
-    sensorHistFlush();  // the chart must survive this reboot
+    otaRollbackConfirm();  // asked for over HTTP: a fresh image must not be rolled back
+    sensorHistFlush();     // the chart must survive this reboot
+    mqttFlushSave();       // ...and a value an HA slider set seconds ago
     delay(150);
     ESP.restart();
   }

@@ -8,17 +8,26 @@
 #include "lwip/igmp.h"
 #include "lwip/netif.h"
 
+#include <esp_wifi.h>
+
+#include <atomic>
+
 #include "settings.h"
 #include "web.h"
 
 static DNSServer dns;
 static bool portal = false;
 static bool apFailed = false;  // softAP never came up: web UI unreachable
-static bool mdnsUp = false;
+static std::atomic<bool> mdnsUp{false};  // set by netLoop, read by the watchdog task
 static bool connecting = false;
 static uint32_t tConnect = 0;
-static uint8_t failCount = 0;    // consecutive rejected STA attempts
-static uint32_t retryAt = 0;     // deadline of a periodic STA retry from the portal
+// failCount and lastDisc are written by the Wi-Fi EVENT task
+// (onStaDisconnected) and read / reset by netLoop on loopTask: atomics, so
+// the compiler may neither cache them in a register across the loop nor
+// split the increment. Relaxed is enough - they are statistics, no other
+// state is published through them.
+static std::atomic<uint8_t> failCount{0};  // consecutive rejected STA attempts
+static uint32_t retryAt = 0;               // deadline of a periodic STA retry from the portal
 static String apSsid;
 
 // ---------------- TX power ceiling ----------------
@@ -71,8 +80,8 @@ static void txApplyCeiling() {
 // executed in netLoop's context (at most once per 30 min).
 // Runs on its own tiny task: the query blocks up to 750 ms and must never
 // stall webLoop.
-static volatile bool mdnsSelfOk = true;  // last raw-probe verdict for /api/status
-static volatile uint8_t mdnsLastProbe = 0;  // 2 ours / 1 foreign / 0 no answer
+static std::atomic<bool> mdnsSelfOk{true};  // last raw-probe verdict for /api/status (watchdog task -> loop)
+static std::atomic<uint8_t> mdnsLastProbe{0};  // 2 ours / 1 foreign / 0 no answer (same crossing)
 
 // hostname snapshot for the watchdog task. settings.hostname is a String
 // owned by the loop context: applyConfig() may reassign it (free+realloc)
@@ -173,7 +182,12 @@ static uint8_t mdnsRawProbe(const char *host, IPAddress &who) {
   while (millis() - t0 < 750) {
     int p = udp.parsePacket();
     if (!p) { delay(5); continue; }
-    if (udp.remotePort() != 5353) continue;  // not an mDNS answer
+    if (udp.remotePort() != 5353) {  // not an mDNS answer
+      // release the RX buffer: an unread packet makes parsePacket() keep
+      // answering 0 for the rest of the window
+      udp.flush();
+      continue;
+    }
     int n = udp.read(buf, sizeof(buf) - 1);
     if (n < 12) continue;
     // scan the packet for an A record trailer: 00 01 (A) xx xx (class,
@@ -205,15 +219,19 @@ static uint8_t mdnsRawProbe(const char *host, IPAddress &who) {
 // completely; if it fails, the stack is alive and we back off silently.
 // It answers A/ANY queries for our own name and nothing else.
 static WiFiUDP miniRes;
-static bool miniArmed = false;
+// written by the watchdog task, read by the loop ([net] hb): one more flag
+// that crosses the task border
+static std::atomic<bool> miniArmed{false};
 
 static void miniTryArm() {
   if (miniArmed) return;
-  static uint32_t retryAt = 0;
-  if ((int32_t)(millis() - retryAt) >= 0) retryAt = 0;  // throttle window open
-  if (retryAt) return;
-  retryAt = millis() + 1800000UL;  // one attempt per 30 min: a refused bind
-                                   // logs an ERROR line from the core
+  // its OWN throttle deadline - not the file-scope retryAt, which paces the
+  // portal's STA retries. A local static of that name used to shadow it.
+  static uint32_t bindRetryAt = 0;
+  if ((int32_t)(millis() - bindRetryAt) >= 0) bindRetryAt = 0;  // throttle window open
+  if (bindRetryAt) return;
+  bindRetryAt = millis() + 1800000UL;  // one attempt per 30 min: a refused bind
+                                      // logs an ERROR line from the core
   if (!miniRes.beginMulticast(IPAddress(224, 0, 0, 251), 5353)) {
     // bind refused: the IDF stack is alive and holding :5353. With a
     // Keenetic-style mDNS reflector on the router our probes can NEVER
@@ -232,33 +250,36 @@ static void miniTryArm() {
   Serial.println(F("[net] mDNS: IDF stack is not holding :5353 -> mini-responder ARMED"));
 }
 
-// answer one A query for "<host>.local" if that is what arrived
-static void miniService(const char *host) {
+// Consume ONE queued packet and, if it is an A/ANY query for "<host>.local",
+// answer it. Returns true when a packet was taken (whatever it was), false
+// when the socket is empty - the caller drains the queue with it.
+static bool miniService(const char *host) {
   int p = miniRes.parsePacket();
-  if (p < 17) return;
+  if (!p) return false;                       // nothing queued
+  if (p < 17) return true;
   uint8_t in[512];
   int n = miniRes.read(in, sizeof(in));
-  if (n < 17) return;
-  if (in[2] & 0x80) return;                  // not a query
-  if (((in[4] << 8) | in[5]) < 1) return;    // no questions
+  if (n < 17) return true;
+  if (in[2] & 0x80) return true;              // not a query
+  if (((in[4] << 8) | in[5]) < 1) return true;  // no questions
   // parse the first qname (plain labels; compressed query names are bogus)
   char name[64];
   int ln = 0, o = 12;
   while (o < n) {
     uint8_t l = in[o++];
     if (l == 0) break;
-    if (l & 0xC0 || l > 32) return;
+    if (l & 0xC0 || l > 32) return true;
     if (ln && ln + 1 < (int)sizeof(name)) name[ln++] = '.';
     for (int i = 0; i < l && o < n; i++, o++)
       if (ln + 1 < (int)sizeof(name)) name[ln++] = (char)tolower(in[o]);
   }
-  if (o + 4 > n) return;
+  if (o + 4 > n) return true;
   name[ln] = 0;
   char want[48];
   snprintf(want, sizeof(want), "%s.local", host);
-  if (strcasecmp(name, want) != 0) return;
+  if (strcasecmp(name, want) != 0) return true;
   uint16_t qtype = (uint16_t)((in[o] << 8) | in[o + 1]);
-  if (qtype != 1 && qtype != 255) return;    // A or ANY only
+  if (qtype != 1 && qtype != 255) return true;  // A or ANY only
 
   uint8_t out[80];
   memcpy(out, in, 2);                        // echo the transaction id
@@ -282,39 +303,46 @@ static void miniService(const char *host) {
   else miniRes.beginPacket(miniRes.remoteIP(), miniRes.remotePort());
   miniRes.write(out, w);
   miniRes.endPacket();
+  return true;
 }
+// packets answered per wake: a burst is drained in one go, the task still
+// yields between wakes
+#define MINI_BURST_MAX 8
 
-static void mdnsWatchdogTask(void *) {
-  uint8_t prev = 0xFF;  // last probe verdict, for change-only logging
-  uint32_t probeAt = 0;
-  for (;;) {
-    delay(100);
-    if (mdnsUp && WiFi.status() == WL_CONNECTED && miniArmed) {
-      char host[33];
-      xSemaphoreTake(wdHostMutex(), portMAX_DELAY);
-      strcpy(host, wdHost);
-      xSemaphoreGive(wdHostMutex());
-      miniService(host);
+// watchdog state. Its task is the only writer here; [net] hb (on the loop)
+// reads the stack figure.
+static std::atomic<uint32_t> wdStackFree{0};  // task stack high-water mark, bytes (0 = not measured yet)
+static uint32_t probeAt = 0;                  // when the next legacy self-probe is due
+static uint8_t probePrev = 0xFF;              // last verdict, for change-only logging
+
+// One pass of the mDNS watchdog; the task below only paces it. Public on
+// purpose: the task itself never returns, so this is the testable unit.
+void netMdnsWatchdogTick() {
+  if (mdnsUp && WiFi.status() == WL_CONNECTED && miniArmed) {
+    char host[33];
+    xSemaphoreTake(wdHostMutex(), portMAX_DELAY);
+    strcpy(host, wdHost);
+    xSemaphoreGive(wdHostMutex());
+    // DRAIN the socket: one packet per wake (100 ms) left the rest of a
+    // burst in the driver's queue to be dropped or answered far too late
+    for (int i = 0; i < MINI_BURST_MAX && miniService(host); i++) {
     }
-    if ((int32_t)(millis() - probeAt) >= 0) {
-      probeAt = millis() + 60000;
-      if (!mdnsUp || WiFi.status() != WL_CONNECTED) {
-        prev = 0xFF;  // re-log the first verdict after a reconnect
-        continue;
-      }
-      if (WiFi.scanComplete() == WIFI_SCAN_RUNNING || webScanRecent()) {
-        // the radio is off-channel scanning right now: mDNS deafness here
-        // is physics, not a symptom
-        continue;
-      }
+  }
+  if ((int32_t)(millis() - probeAt) >= 0) {
+    probeAt = millis() + 60000;
+    if (!mdnsUp || WiFi.status() != WL_CONNECTED) {
+      probePrev = 0xFF;  // re-log the first verdict after a reconnect
+    } else if (WiFi.scanComplete() != WIFI_SCAN_RUNNING && !webScanRecent()) {
+      // (while the radio is off-channel scanning, mDNS deafness is physics,
+      // not a symptom: no verdict that minute)
       char host[33];
       xSemaphoreTake(wdHostMutex(), portMAX_DELAY);
       strcpy(host, wdHost);
       xSemaphoreGive(wdHostMutex());
       IPAddress who;
       uint8_t v = mdnsRawProbe(host, who);
-      if (v != prev) {
-        prev = v;
+      if (v != probePrev) {
+        probePrev = v;
         if (v == 2)
           Serial.println(F("[net] mDNS: legacy self-probe OK (answered with our ip)"));
         else if (v == 1)
@@ -331,9 +359,18 @@ static void mdnsWatchdogTask(void *) {
       // telemetry: mdnsSelfOk feeds /api/status; "no answer" alone is NOT
       // a failure, a foreign ip is. With the mini armed and answering, the
       // NEXT probe will succeed and flip the verdict back to ok.
-      mdnsLastProbe = v;
-      mdnsSelfOk = (v != 1);
+      mdnsLastProbe.store(v, std::memory_order_relaxed);
+      mdnsSelfOk.store(v != 1, std::memory_order_relaxed);
     }
+  }
+  // the calling task's stack, for [net] hb: 4096 bytes with nothing watching them
+  wdStackFree.store(uxTaskGetStackHighWaterMark(nullptr), std::memory_order_relaxed);
+}
+
+static void mdnsWatchdogTask(void *) {
+  for (;;) {
+    delay(100);
+    netMdnsWatchdogTick();
   }
 }
 
@@ -347,7 +384,8 @@ static uint32_t portalGraceAt = 0;
 // only network), 4WAY_HANDSHAKE_TIMEOUT (wrong password), BEACON_TIMEOUT
 // (weak signal). Keep the last reason for /api/status (the portal shows it)
 // and log it instead of guessing.
-static uint8_t lastDisc = 0;
+// (written in the Wi-Fi event task, read by the loop: an atomic, see failCount)
+static std::atomic<uint8_t> lastDisc{0};
 
 static void onStaDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
   uint8_t r = info.wifi_sta_disconnected.reason;
@@ -355,8 +393,8 @@ static void onStaDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
   // it is not a connection failure and must not overwrite the real reason
   // (e.g. 4WAY_HANDSHAKE_TIMEOUT = wrong password)
   if (r == WIFI_REASON_ASSOC_LEAVE) return;
-  lastDisc = r;
-  failCount++;
+  lastDisc.store(r, std::memory_order_relaxed);
+  failCount.fetch_add(1, std::memory_order_relaxed);
   Serial.printf("[net] disconnected: %s (%u)\n",
                 WiFi.disconnectReasonName((wifi_err_reason_t)r), (unsigned)r);
 }
@@ -374,7 +412,14 @@ static void onStaDisconnected(WiFiEvent_t, WiFiEventInfo_t info) {
 //      real SSID, which the AP validates — exactly how phones connect.
 //      With several hidden APs around we take the strongest and hope it
 //      is ours; a mismatch just fails the assoc and we retry later.
-// Blocking (~2s over all channels), called from netLoop only, throttled.
+//
+// The attempt is ASYNCHRONOUS. It used to be one blocking scan (~2 s on an
+// idle radio, and the core waits up to 10 s for its DONE event) during which
+// the LEDs froze, the button was deaf and no web request was served.
+// tryDirectedConnect() only STARTS the scan and returns; directedPoll()
+// finishes the attempt from the next netLoop passes. The core calls and
+// their order are exactly those of the blocking version - only the timing
+// changed: while the scan runs, netLoop does nothing else (see netLoop).
 static uint32_t directedNextAt = 0;
 // directed windows spent since the last success / portal. While failures
 // are environmental (NO_AP_FOUND / BEACON_TIMEOUT — hidden APs, a router
@@ -384,12 +429,91 @@ static uint32_t directedNextAt = 0;
 // hold the portal hostage.
 #define DIRECTED_MAX_TRIES 3
 static uint8_t directedTries = 0;
+static bool directedScanning = false;
+static uint32_t directedScanAt = 0;
+// a backstop only: the core reports a scan FAILED by itself after
+// max_ms_per_chan * 20 (2.4 s at our dwell)
+#define DIRECTED_SCAN_MS 3000UL
+
+bool netDirectedScanning() { return directedScanning; }
+
+// second half: the results are in (or the scan is declared lost) - pick a
+// record and connect, or hand the radio back to the normal retries
+static void directedFinish() {
+  directedScanning = false;
+  directedNextAt = millis() + 30000;
+  const char *ssid = settings.wifiSsid.c_str();
+  int n = WiFi.scanComplete();
+  int named = -1, hiddenRec = -1;
+  for (int i = 0; i < n; i++) {
+    String s = WiFi.SSID(i);
+    if (s == ssid) {
+      if (named < 0 || WiFi.RSSI(i) > WiFi.RSSI(named)) named = i;
+    } else if (!s.length()) {
+      if (hiddenRec < 0 || WiFi.RSSI(i) > WiFi.RSSI(hiddenRec)) hiddenRec = i;
+    }
+  }
+  int best = named >= 0 ? named : hiddenRec;
+  uint8_t bssid[6] = {0};
+  int channel = 0, rssi = 0;
+  if (best >= 0) {  // copy out BEFORE scanDelete() frees the record list
+    memcpy(bssid, WiFi.BSSID(best), 6);
+    channel = WiFi.channel(best);
+    rssi = WiFi.RSSI(best);
+  }
+  WiFi.scanDelete();
+  WiFi.setAutoReconnect(true);
+  txApplyCeiling();  // scan + BSSID connect path: keep the board ceiling
+  if (best < 0) {
+    // neither a named record nor a blank-SSID beacon: wrong SSID (it is
+    // CASE-SENSITIVE), the AP is off, or it is 5 GHz-only
+    Serial.println(F("[net] fallback: no name match and no hidden beacons"));
+    return;
+  }
+  Serial.printf("[net] fallback: %s ch=%d rssi=%d bssid=%02x%02x%02x..%02x%02x%02x\n",
+                named >= 0 ? "ssid match" : "hidden beacon (blank SSID)", channel, rssi,
+                bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+  // hostname must ride EVERY connect: routers (ZyXEL/Keenetic) register the
+  // DHCP client name in their DNS - a reconnect without it drops the
+  // name->IP record and the page stops opening "by name" until a reboot
+  WiFi.setHostname(settings.hostname.c_str());
+  WiFi.begin(ssid, settings.wifiPass.c_str(), channel, bssid);
+  tConnect = millis();
+  // The failures that triggered this fallback burned the portal guard's
+  // budget (failCount >= 10 / 20 s timeout) on the NAIVE connect path.
+  // Without a reset, the very next netLoop pass (throttle closed,
+  // failCount still >= 10, timeout long since fired) runs startPortal()
+  // and murders this association mid handshake - the "hidden AP
+  // sometimes falls to the portal" bug. The directed attempt gets a
+  // budget of its own: counters from zero and a fresh 20 s clock
+  // (connecting=true switches the timeout to the tConnect base).
+  failCount.store(0, std::memory_order_relaxed);
+  connecting = true;
+}
+
+static void directedPoll() {
+  if (WiFi.scanComplete() != WIFI_SCAN_RUNNING ||
+      millis() - directedScanAt > DIRECTED_SCAN_MS)
+    directedFinish();
+}
+
+// the user just saved new credentials: a fallback in flight is scanning for
+// the OLD ones - stop it so the radio is free for the new attempt
+static void directedCancel() {
+  if (!directedScanning) return;
+  directedScanning = false;
+  esp_wifi_scan_stop();  // the core gets its SCAN_DONE and frees the SCANNING bit
+  WiFi.scanDelete();
+  WiFi.setAutoReconnect(true);
+}
+
 static void tryDirectedConnect() {
   if (!settings.wifiSsid.length()) return;
-  // a web-side /api/networks scan may own the radio right now: our sync
-  // scan would bounce off the core's SCANNING bit and waste this attempt —
+  // the radio is somebody else's right now: a web-side /api/networks scan
+  // in flight, or its result still waiting to be collected. A scan started
+  // now would bounce off the core's SCANNING bit and waste this attempt -
   // come back on the next netLoop pass instead (no throttle bump)
-  if (WiFi.scanComplete() == WIFI_SCAN_RUNNING) return;
+  if (WiFi.scanComplete() == WIFI_SCAN_RUNNING || webScanRecent()) return;
   directedTries++;  // every real attempt spends one of the chained windows
   Serial.printf("[net] fallback scan for \"%s\" (hidden incl.)\n",
                 settings.wifiSsid.c_str());
@@ -397,51 +521,15 @@ static void tryDirectedConnect() {
   // started mid-attempt just fails
   WiFi.setAutoReconnect(false);
   WiFi.disconnect(false);
-  // hostname must ride EVERY connect: routers (ZyXEL/Keenetic) register the
-  // DHCP client name in their DNS — a reconnect without it drops the
-  // name->IP record and the page stops opening "by name" until a reboot
-  WiFi.setHostname(settings.hostname.c_str());
-  int n = WiFi.scanNetworks(false, true, false, 120);
-  int named = -1, hiddenRec = -1;
-  for (int i = 0; i < n; i++) {
-    String s = WiFi.SSID(i);
-    if (s == settings.wifiSsid) {
-      if (named < 0 || WiFi.RSSI(i) > WiFi.RSSI(named)) named = i;
-    } else if (!s.length()) {
-      if (hiddenRec < 0 || WiFi.RSSI(i) > WiFi.RSSI(hiddenRec)) hiddenRec = i;
-    }
+  directedScanAt = millis();
+  if (WiFi.scanNetworks(true, true, false, 120) == WIFI_SCAN_RUNNING) {
+    directedScanning = true;
+    return;  // directedPoll() picks it up from the next netLoop pass
   }
-  int best = named >= 0 ? named : hiddenRec;
-  if (best >= 0) {
-    const uint8_t *b = WiFi.BSSID(best);
-    Serial.printf("[net] fallback: %s ch=%d rssi=%d bssid=%02x%02x%02x..%02x%02x%02x\n",
-                  named >= 0 ? "ssid match" : "hidden beacon (blank SSID)",
-                  (int)WiFi.channel(best), (int)WiFi.RSSI(best),
-                  b[0], b[1], b[2], b[3], b[4], b[5]);
-    WiFi.begin(settings.wifiSsid.c_str(), settings.wifiPass.c_str(),
-               WiFi.channel(best), WiFi.BSSID(best));
-    tConnect = millis();
-    // The failures that triggered this fallback burned the portal guard's
-    // budget (failCount >= 10 / 20 s timeout) on the NAIVE connect path.
-    // Without a reset, the very next netLoop pass (throttle closed,
-    // failCount still >= 10, timeout long since fired) runs startPortal()
-    // and murders this association mid handshake — the "hidden AP
-    // sometimes falls to the portal" bug. The directed attempt gets a
-    // budget of its own: counters from zero and a fresh 20 s clock
-    // (connecting=true switches the timeout to the tConnect base).
-    failCount = 0;
-    connecting = true;
-  } else {
-    // neither a named record nor a blank-SSID beacon: wrong SSID (it is
-    // CASE-SENSITIVE), the AP is off, or it is 5 GHz-only
-    Serial.println(F("[net] fallback: no name match and no hidden beacons"));
-  }
-  WiFi.scanDelete();
-  WiFi.setAutoReconnect(true);
-  txApplyCeiling();  // sync scan + BSSID connect path: keep the board ceiling
-  directedNextAt = millis() + 30000;
+  // the driver would not take the scan (still busy after an earlier one):
+  // a wasted attempt, same as a scan that found nothing
+  directedFinish();
 }
-
 static void startConnect() {
   WiFi.setAutoReconnect(true);  // quick retries while we just want to connect
   WiFi.setHostname(settings.hostname.c_str());
@@ -472,7 +560,7 @@ static void startPortal() {
   portal = true;
   apFailed = !ap;
   retryAt = 0;
-  failCount = 0;
+  failCount.store(0, std::memory_order_relaxed);
   directedTries = 0;  // portal-side retries start with a clean chain budget
   tConnect = millis();
   txApplyCeiling();  // mode switch to AP: the PHY limit must survive it
@@ -511,8 +599,15 @@ void netBegin() {
   netSetTxPower(WIFI_TX_POWER_DBM);
   WiFi.onEvent(onStaDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   // NTP clock (for the Clock display mode): syncs whenever STA is up.
-  // The timezone comes from settings.tz (applied in Settings::sanitize).
-  configTime(0, 0, "pool.ntp.org", "time.google.com");
+  // configTzTime, NOT configTime: the core's configTime(0,0,...) calls
+  // setTimeZone() internally (esp32-hal-time.c), which overwrites the TZ
+  // env with "UTC0" - silently undoing the zone Settings::sanitize()
+  // applied at boot. The device then ran its Clock and scheduler on UTC
+  // until the first web-UI settings save re-ran sanitize(). configTzTime
+  // sets the SNTP servers and the POSIX TZ together; a UI zone change
+  // still applies instantly via sanitize() (SNTP is TZ-independent - it
+  // stores UTC, localtime_r converts on read).
+  configTzTime(settings.tz.c_str(), "pool.ntp.org", "time.google.com");
   Serial.printf("[net] configured=%d\n", (int)settings.wifiConfigured);
   if (settings.wifiConfigured) {
     startConnect();
@@ -525,11 +620,49 @@ void netBegin() {
   xTaskCreate(mdnsWatchdogTask, "mdnsWd", 4096, nullptr, 3, nullptr);
 }
 
+// the portal-side STA attempt itself
+static void portalStaStart() {
+  WiFi.setAutoReconnect(true);
+  WiFi.setHostname(settings.hostname.c_str());
+  WiFi.mode(WIFI_AP_STA);
+  txApplyCeiling();  // mode switch: keep the board ceiling
+  // failCount must not carry over between portal windows: with the core
+  // carousel on, the PREVIOUS window's fails would trip the directed
+  // branch on this window's very first passes and cut a healthy
+  // association attempt short. Each window starts its budget from zero
+  // (the outside-portal guard, failCount >= 10, never sees this reset:
+  // it runs only here, inside the portal).
+  failCount.store(0, std::memory_order_relaxed);
+  WiFi.begin(settings.wifiSsid.c_str(), settings.wifiPass.c_str());
+  connecting = true;
+  tConnect = millis();
+  retryAt = millis() + 15000;  // wrong password etc: back to AP-only
+  Serial.printf("[net] portal: trying STA \"%s\"\n", settings.wifiSsid.c_str());
+}
+
+// set when /api/wifi arrives while a directed fallback still owns the radio:
+// netLoop starts the new attempt a few passes later, once the scan stop has
+// settled in the driver (see netPortalTrySta)
+static bool staPending = false;
+static uint32_t staPendingAt = 0;
+
+// one-shot latch of the reconnect re-announce: true while STA is up, reset
+// on every disconnected netLoop pass. File-scope on purpose: the old static
+// inside the connected branch was never reset on a drop, so the re-announce
+// below was dead code (on the FIRST connect of a boot mdnsUp is still false
+// - MDNS.begin() runs later in the same pass).
+static bool prevConn = false;
+
 void netLoop() {
   static int lastSta = -1;
   static uint32_t lastConn = 0;  // last moment STA was connected (0 = never)
   static uint32_t hbAt = 0;      // heartbeat: catch "page dead" states live
   wdHostUpdate();  // feed the watchdog's hostname snapshot (see net.h race note)
+
+  if (staPending && (int32_t)(millis() - staPendingAt) >= 0) {
+    staPending = false;
+    portalStaStart();
+  }
 
   // TX power ceiling audit (see the ceiling block on top): whatever raised
   // the PHY limit above the board ceiling — a core re-init, a mode switch
@@ -566,11 +699,12 @@ void netLoop() {
     // 2 answered-with-our-ip, 1 answered-by-another-device (conflict!),
     // 0 no answer -> the mini-responder then tries to take over :5353;
     // mini=1 -> it armed (the IDF stack was dead, .local is served by us).
-    Serial.printf("[net] hb st=%d ip=%s heap=%u min=%u mdns=%d grp=%d ans=%d mini=%d\n", st,
+    Serial.printf("[net] hb st=%d ip=%s heap=%u min=%u mdns=%d grp=%d ans=%d mini=%d wdstk=%u\n", st,
                   WiFi.localIP().toString().c_str(),
                   (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
                   mdnsUp ? 1 : 0, mdnsGroupPresent() ? 1 : 0,
-                  (int)mdnsLastProbe, miniArmed ? 1 : 0);
+                  (int)mdnsLastProbe, miniArmed ? 1 : 0,
+                  (unsigned)wdStackFree.load(std::memory_order_relaxed));
   }
   if (portal) dns.processNextRequest();
 
@@ -579,9 +713,10 @@ void netLoop() {
   if (conn) {
     connecting = false;
     lastConn = millis();
-    lastDisc = 0;  // stale reason must not surface after a success
-    failCount = 0;
+    lastDisc.store(0, std::memory_order_relaxed);  // stale reason must not surface after a success
+    failCount.store(0, std::memory_order_relaxed);
     directedTries = 0;  // a fresh drop starts the directed chain over
+    if (directedScanning) directedCancel();  // connected anyway: nothing left to scan for
     {
       // DHCP may hand out a DIFFERENT lease after a reconnect (ours rides
       // the fallback path) — a silent IP change looks exactly like "the
@@ -620,8 +755,11 @@ void netLoop() {
       // it — re-setting the same hostname restarts the probe+announce
       // cycle instead, putting a fresh A record with the CURRENT IP on
       // the air (client caches heal, a renewed DHCP lease is covered).
-      // No mdns_free/mdns_init roulette, no dead window.
-      static bool prevConn = false;
+      // No mdns_free/mdns_init roulette, no dead window. prevConn is
+      // reset on every disconnected pass (file-scope), so this fires
+      // exactly once per RECONNECT. NB: the call starts with a goodbye
+      // (TTL 0) - a short "name does not exist" window per reconnect,
+      // the owner's accepted trade-off.
       if (!prevConn && mdnsUp) {
         if (mdns_hostname_set(settings.hostname.c_str()) == ESP_OK)
           Serial.println(F("[net] mDNS: re-announced after reconnect"));
@@ -673,7 +811,15 @@ void netLoop() {
       }
     }
   } else {
+    prevConn = false;  // arm the one-shot re-announce for the next reconnect
     portalGraceAt = 0;  // STA dropped mid-grace: keep the portal, retry below
+    // A directed fallback owns the radio until its scan is in. The retry /
+    // portal logic below must wait for it - the "20 s of silence" guard would
+    // otherwise open the portal over an attempt that has not even connected.
+    if (directedScanning) {
+      directedPoll();
+      return;
+    }
     // NOTE: mDNS is NOT torn down on a drop anymore. The old MDNS.end()
     // here + MDNS.begin() on the reconnect rolled the mdns_init()-after-
     // mdns_free() dice on EVERY reconnect: with a hidden SSID (unreliable
@@ -697,6 +843,10 @@ void netLoop() {
       txApplyCeiling();  // mode switch: keep the board ceiling
     }
     if (settings.wifiConfigured) {
+      // Both come from the Wi-Fi event task: read ONCE per pass, so a single
+      // decision never mixes two moments
+      const uint8_t fails = failCount.load(std::memory_order_relaxed);
+      const uint8_t disc = lastDisc.load(std::memory_order_relaxed);
       if (!portal) {
         bool timeout = (connecting && millis() - tConnect > 20000) ||
                        (!connecting && lastConn && millis() - lastConn > 20000);
@@ -705,27 +855,31 @@ void netLoop() {
         // directed windows (~90 s of fighting) before the portal may win.
         // Credential failures (4WAY...) never chain — a typo'd password
         // must reach the portal on the first window.
-        bool environmental = lastDisc == WIFI_REASON_BEACON_TIMEOUT ||
-                             lastDisc == WIFI_REASON_NO_AP_FOUND;
-        if (failCount >= 3 && (int32_t)(millis() - directedNextAt) >= 0) {
+        bool environmental = disc == WIFI_REASON_BEACON_TIMEOUT ||
+                             disc == WIFI_REASON_NO_AP_FOUND;
+        if (fails >= 3 && (int32_t)(millis() - directedNextAt) >= 0) {
           // hidden AP / stubborn NO_AP_FOUND: probe for the exact SSID
           // and connect by BSSID before giving up to the portal
           tryDirectedConnect();
-        } else if ((failCount >= 10 || timeout) &&
+        } else if ((fails >= 10 || timeout) &&
                    !(environmental && directedTries < DIRECTED_MAX_TRIES)) {
           // 10 rejected attempts or 20s of silence -> full portal (AP only,
           // STA off): the beacon is rock stable, phones always see it
           startPortal();
         }
       } else if (retryAt) {
-        if (failCount >= 3 && (int32_t)(millis() - directedNextAt) >= 0) {
-          // same directed-SSIDs fallback inside the 15s portal retry window
+        if (fails >= 3 && (int32_t)(millis() - directedNextAt) >= 0) {
+          // same directed-SSIDs fallback, and it really runs INSIDE the
+          // 15 s portal retry window: the window keeps the core's
+          // auto-reconnect on (see the periodic retry below), so
+          // failCount reaches 3 within the window itself
           tryDirectedConnect();
           retryAt = millis() + 15000;  // the scan itself eats ~2s of it
         } else if ((int32_t)(millis() - retryAt) >= 0) {
           // a short STA attempt (right after saving Wi-Fi / the periodic
           // retry) is in flight; give it 15s, then drop STA again
           retryAt = 0;
+          WiFi.setAutoReconnect(false);  // window over: no core retries outside it
           WiFi.disconnect(false);
           WiFi.mode(WIFI_AP);
           txApplyCeiling();  // mode switch: keep the board ceiling
@@ -740,6 +894,21 @@ void netLoop() {
         WiFi.mode(WIFI_AP_STA);
         WiFi.setHostname(settings.hostname.c_str());  // keep the DHCP name alive
         txApplyCeiling();  // mode switch: keep the board ceiling
+        // startPortal() leaves the core's auto-reconnect OFF, so a 15 s
+        // window used to hold exactly ONE association attempt: failCount
+        // grew by 1 per window and the directed fallback above first ran
+        // at the START of the 4th window (~6 min late - a hidden router
+        // coming back was picked up minutes after the portal opened).
+        // Re-enable it for the window: the core retries association
+        // inside the window, failCount reaches 3 and the fallback runs
+        // in the FIRST window. The window-end branch below switches it
+        // back off; startPortal() still switches it off unconditionally.
+        WiFi.setAutoReconnect(true);
+        // fresh fail budget for the window (see portalStaStart): the
+        // previous window's fails must not trip the directed branch on
+        // this window's first passes and waste the window on a scan
+        // while a normal association is still in flight
+        failCount.store(0, std::memory_order_relaxed);
         WiFi.begin(settings.wifiSsid.c_str(), settings.wifiPass.c_str());
         retryAt = millis() + 15000;
       }
@@ -771,15 +940,16 @@ bool netApFailed() {
 // guess <host>.local, which Android cannot resolve at all.
 void netPortalTrySta() {
   if (!portal) return;
-  WiFi.setAutoReconnect(true);
-  WiFi.setHostname(settings.hostname.c_str());
-  WiFi.mode(WIFI_AP_STA);
-  txApplyCeiling();  // mode switch: keep the board ceiling
-  WiFi.begin(settings.wifiSsid.c_str(), settings.wifiPass.c_str());
-  connecting = true;
-  tConnect = millis();
-  retryAt = millis() + 15000;  // wrong password etc: back to AP-only
-  Serial.printf("[net] portal: trying STA \"%s\"\n", settings.wifiSsid.c_str());
+  if (directedScanning) {
+    // the fallback is mid-scan for the OLD credentials: stop it and let
+    // netLoop start the new attempt once the stop has settled
+    directedCancel();
+    staPending = true;
+    staPendingAt = millis() + 50;
+    Serial.println(F("[net] portal: fallback scan stopped for new credentials"));
+    return;
+  }
+  portalStaStart();
 }
 
 // Runtime TX power entry point: manual=true (serial "TXPWR") exempts the
@@ -803,8 +973,9 @@ void netSetTxPower(float dbm, bool manual) {
     Serial.println(F("[net] set tx power FAILED"));
 }
 
-uint8_t netLastDisconnectReason() { return lastDisc; }
+uint8_t netLastDisconnectReason() { return lastDisc.load(std::memory_order_relaxed); }
 
 const char *netLastDisconnectName() {
-  return lastDisc ? WiFi.disconnectReasonName((wifi_err_reason_t)lastDisc) : "";
+  uint8_t r = lastDisc.load(std::memory_order_relaxed);
+  return r ? WiFi.disconnectReasonName((wifi_err_reason_t)r) : "";
 }

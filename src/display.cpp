@@ -15,6 +15,8 @@
 #include "sensor.h"
 #include "settings.h"
 
+#include <string.h>
+
 struct Disp {
   uint8_t addr = 0;  // 7-bit I2C address
   Adafruit_SSD1306 *ssd = nullptr;
@@ -27,6 +29,15 @@ struct Disp {
   bool hasImg = false;
   bool poweredOff = false;
   uint32_t lastRender = 0;  // per-display redraw timer
+  bool due = false;         // a render is owed but had to wait for the wire (displayLoop)
+  uint32_t lastPush = 0;    // when a whole frame last reached the panel
+  // What the panel really shows: the frame that reached it last. The Adafruit
+  // drivers only own a buffer and will not say, so every render is compared
+  // against this copy and goes out only when it differs — a static picture
+  // costs no wire time at all. `shownValid` false = unknown (the panel slept,
+  // NACKed or was re-initialised): the next render goes out whatever it is.
+  uint8_t shown[IMG_SIZE] = {};
+  bool shownValid = false;
   uint8_t img[IMG_SIZE] = {};  // raw LSB-first XBM (as stored on FS)
   uint8_t bmp[IMG_SIZE] = {};  // MSB-first copy for Adafruit drawBitmap
 };
@@ -57,6 +68,89 @@ static void flush(Disp &d) {
   else if (d.sh) d.sh->display();
 }
 
+// Frame push: the WHOLE frame in one call, the way the Adafruit drivers' own
+// display() does it — in 64-byte data pieces (always inside the 128-byte Wire
+// buffer), every piece carrying its own address, ~26 ms of wire per frame
+// @400 kHz.
+//
+// It used to be ONE piece per displayLoop() pass, "so the loop is never held
+// for more than ~1.7 ms". The bill for that was paid on the panel: a frame
+// crawled down the screen over 16 loop passes, and how long that took was up
+// to whatever else the loop was doing at the time — a web request, the LED
+// frame, MQTT. On an animation that is a tearing edge visible to the eye.
+// Continuous, a frame lands in a fixed ~26 ms.
+//
+// The blocking is deliberate and bounded: ONE frame per loop pass at most
+// (displayLoop), so the loop waits for at most ~26 ms — nothing against the
+// 5 s of the loop watchdog. And it is a WAIT, not work: the task sleeps while
+// the I2C peripheral talks, the Wi-Fi stack keeps running meanwhile.
+//
+// flush() above stays for the two one-off cases (init, off) where the clear
+// must be complete before the next command goes out.
+#define FLUSH_COLS 64
+#define FLUSH_CHUNKS ((128 / FLUSH_COLS) * ((64 + 7) / 8))  // column halves x pages
+static_assert(IMG_SIZE == (128 / 8) * 64, "a frame is exactly one 128x64 page buffer");
+
+// Send the driver's buffer to the panel, all of it. False = the panel NACKed
+// (or the bus is gone): the frame stopped where it was. The 2 s scan decides
+// whether the panel is gone; until then it is simply tried again.
+static bool pushFrame(Disp &d, const uint8_t *buf) {
+  for (uint8_t chunk = 0; chunk < FLUSH_CHUNKS; chunk++) {
+    const uint8_t page = chunk >> 1, col = (chunk & 1) * FLUSH_COLS;
+    // every piece re-asserts its address: a frame that was cut short leaves
+    // no stray pointer behind, the next one starts clean at page 0
+    Wire.beginTransmission(d.addr);
+    Wire.write(0x00);  // control byte: commands follow
+    if (d.ssd) {       // SSD1306: horizontal addressing
+      Wire.write(0x20);
+      Wire.write(0x00);                                    // horizontal addressing mode
+      Wire.write(0x22);                                    // SET PAGE ADDRESS
+      Wire.write(page);
+      Wire.write(page);                                    // this page only
+      Wire.write(0x21);                                    // SET COLUMN ADDRESS
+      Wire.write(col);
+      Wire.write(col + FLUSH_COLS - 1);
+    } else {           // SH1106: page addressing only; its RAM starts 2 columns in
+      const uint8_t c = col + 2;
+      Wire.write(0xB0 | page);
+      Wire.write(0x10 | (c >> 4));                         // column, high nibble
+      Wire.write(c & 0x0F);                                // column, low nibble
+    }
+    bool ok = Wire.endTransmission() == 0;
+    if (ok) {
+      Wire.beginTransmission(d.addr);
+      Wire.write(0x40);  // control byte: data follows
+      ok = Wire.write(buf + page * 128 + col, FLUSH_COLS) == FLUSH_COLS &&
+           Wire.endTransmission() == 0;
+    }
+    if (!ok) return false;
+  }
+  return true;
+}
+
+// After render(): put the picture on the panel — unless it is already there.
+// Returns whether a frame went out (the caller paces the wire on it).
+static bool presentFrame(Disp &d, bool force) {
+  // getBuffer() lives on the concrete drivers, not on the GFX base
+  const uint8_t *buf = d.ssd ? d.ssd->getBuffer() : (d.sh ? d.sh->getBuffer() : nullptr);
+  if (!buf) return false;
+  // Info, an Image, an animation frame that did not move: rendered again and
+  // again, and worth no wire time — nothing goes out unless a pixel changed
+  if (!force && d.shownValid && memcmp(buf, d.shown, IMG_SIZE) == 0) return false;
+  if (!pushFrame(d, buf)) {
+    d.shownValid = false;  // cut short: what the panel shows now is unknown
+    return false;
+  }
+  memcpy(d.shown, buf, IMG_SIZE);
+  d.shownValid = true;
+  return true;
+}
+
+// A panel can lose its picture RAM on a power dip and go on ACKing: the copy
+// above would then say "already there" for ever. A forced whole frame now and
+// then keeps the self-healing the old "every render is a full frame" had.
+#define FRAME_REFRESH_MS 30000UL
+
 // ---------------- native GFX text (classic 6x8 ASCII font) ----------------
 
 static void drawText(Adafruit_GFX &d, int x, int yTop, const char *s,
@@ -81,6 +175,7 @@ static void destroyDriver(Disp &d) {
   d.ssd = nullptr;
   d.sh = nullptr;
   d.g = nullptr;
+  d.shownValid = false;  // the buffer the copy was taken from is gone
 }
 
 static void createDriver(Disp &d) {
@@ -113,6 +208,7 @@ static bool initDisp(Disp &d) {
   d.g->fillScreen(0);
   flush(d);
   d.poweredOff = false;
+  d.shownValid = false;  // a freshly begun panel has blank RAM: whatever the copy remembers, the next render goes out
   return true;
 }
 
@@ -411,7 +507,7 @@ static void drawNoImage(Adafruit_GFX &d) {
 // NTP clock: big HH:MM with a blinking colon + date line
 static void drawClock(Adafruit_GFX &d) {
   time_t now = time(nullptr);
-  if (now < 1700000000L) {  // before Nov 2023 = not synced yet
+  if (now < TIME_SYNCED_AFTER) {  // never synced by NTP
     const char *m = "NO TIME";
     drawText(d, (128 - 6 * (int)strlen(m)) / 2, 22, m, 1);
     const char *s = "waiting for NTP";
@@ -483,14 +579,14 @@ static void render(Disp &d, bool toastActive) {
     String t = fitStr(String(toastMsg), 20);
     drawText(*d.g, 2, 54, t.c_str(), 0);
   }
-  flush(d);
 }
 
 static void offDisp(Disp &d) {
   d.g->fillScreen(0);
-  flush(d);
+  flush(d);  // the clear is synchronous and final, then the panel sleeps
   if (d.ssd) d.ssd->ssd1306_command(SSD1306_DISPLAYOFF);
   else if (d.sh) d.sh->oled_command(SH110X_DISPLAYOFF);
+  d.shownValid = false;  // it sleeps: when it wakes, the picture goes out whole whatever it is
 }
 
 static void onDisp(Disp &d) {
@@ -549,18 +645,22 @@ void displayLoop() {
 
   // Per-display redraw pacing: ANIM displays need high fps, everything else
   // is static content (1s heartbeat / 250ms while a toast is shown).
+  // A frame is ~26 ms of wire time: two ANIM displays never fit into a 40ms
+  // window and starve the LED loop, slow them to 80ms.
   int animCount = 0;
   for (int i = 0; i < DISP_NUM; i++)
     if (disps[i].present && !disps[i].poweredOff &&
         settings.displayMode[i] == DispMode::Anim)
       animCount++;
-  // one full-frame I2C flush is ~24ms @400kHz: two ANIM displays never fit
-  // into a 40ms window and starve the LED loop, slow them to 80ms instead
   uint32_t animIv = animCount > 1 ? 80 : 40;
 
   bool allDirty = dirty;
   dirty = false;
 
+  // At most ONE whole frame on the wire per pass (~26 ms each): two ANIM
+  // panels back to back would hold the loop for twice that, and the LED frame
+  // (40 ms) would skip a beat every time.
+  bool wireTaken = false;
   for (int i = 0; i < DISP_NUM; i++) {
     Disp &d = disps[i];
     if (!d.present || d.poweredOff) continue;
@@ -568,8 +668,18 @@ void displayLoop() {
     bool clockMode = (settings.displayMode[i] == DispMode::Clock);
     uint32_t interval =
         toastActive ? 250 : (animMode ? animIv : (clockMode ? 500 : 1000));
-    if (!allDirty && now - d.lastRender < interval) continue;
+    // `dirty` is consumed by THIS pass: a display that has to wait for the
+    // wire keeps its turn for the next one
+    d.due = d.due || allDirty || now - d.lastRender >= interval;
+    if (!d.due || wireTaken) continue;
+    d.due = false;
     d.lastRender = now;
     render(d, toastActive);
+    // unchanged = nothing on the wire; a forced whole frame now and then
+    // heals a panel whose RAM was scrambled while it went on ACKing
+    if (presentFrame(d, now - d.lastPush >= FRAME_REFRESH_MS)) {
+      d.lastPush = now;
+      wireTaken = true;
+    }
   }
 }

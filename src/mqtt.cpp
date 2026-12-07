@@ -2,12 +2,14 @@
 
 #include "leds.h"
 #include "net.h"
+#include "sensor.h"
 #include "settings.h"
 
 #include <Update.h>
 #include <WiFi.h>
 #include <ArduinoJson.h>
 #include <espMqttClient.h>
+#include <math.h>
 
 // Synchronous MQTT client (bertmelis/espMqttClient): its network engine is
 // pumped by client.loop() from our own mqttLoop() in the Arduino loop, so
@@ -53,6 +55,11 @@ static String tRndSet() { return base() + "/color_random/set"; }
 static String tNumberDiscovery() {
   return String("homeassistant/number/") + base() + "/speed/config";
 }
+// the sensor (hot-pluggable BME280 / BMP280): one entity per quantity
+static String tSenDiscovery(const char *what) {
+  return String("homeassistant/sensor/") + base() + "/" + what + "/config";
+}
+static String tSenState(const char *what) { return base() + "/sensor/" + what + "/state"; }
 static String tRndDiscovery() {
   return String("homeassistant/switch/") + base() + "/color_random/config";
 }
@@ -128,13 +135,130 @@ static void publishRndState() {
                  settings.colorRandom ? "ON" : "OFF");
 }
 
+// ---- the sensor (BME280 / BMP280), hot-pluggable --------------------------
+// One HA sensor entity per quantity the chip can measure: temperature and
+// pressure for both, humidity only on a BME280. A device without a sensor
+// announces none of them. The entities follow the sensor: they are announced
+// when it is detected and stop being updated when it is gone. The switch
+// settings.mqttSensor (the UI's «Передавать показания датчика») sits above
+// all that: off = nothing is announced and whatever was is removed from HA.
+
+// HA shows an entity unavailable when nothing arrives for this long. The
+// state is republished by the 30 s heartbeat, so four beats may be lost.
+#define SENSOR_EXPIRE_S 120
+
+// what the sensor can measure RIGHT NOW: 0 = none, 1 = BMP280, 2 = BME280
+static int sensorClass() {
+  if (!sensorPresent()) return 0;
+  return strcmp(sensorChip(), "BME280") == 0 ? 2 : 1;
+}
+// what gets announced. The forwarding switch (settings.mqttSensor) is
+// stronger than a sensor that is plugged in: switched off it means "nothing"
+// — the entities are REMOVED from HA instead of hanging there unavailable.
+static int fwdSensorClass() { return settings.mqttSensor ? sensorClass() : 0; }
+static const char *sensorClassName(int cls) {
+  return cls == 0 ? "none" : cls == 1 ? "BMP280" : cls == 2 ? "BME280" : "?";
+}
+
+struct SensorQuant {
+  const char *what;     // the topic word and the unique-id tail
+  const char *name;
+  const char *unit;
+  const char *devClass;
+  int minClass;         // the simplest chip that can measure it
+};
+static const SensorQuant SENSORS[] = {
+    {"temperature", "Температура", "°C", "temperature", 1},
+    {"humidity", "Влажность", "%", "humidity", 2},
+    {"pressure", "Давление", "mmHg", "pressure", 1},
+};
+
+// what HA holds RIGHT NOW: the sensor class whose entities are declared
+// (retained configs published and not retracted), 0 = no sensor entities.
+// This is NOT the same as what the sensor measures — the entities of an
+// unplugged sensor are deliberately kept (see mqttLoop), so HA can hold a
+// class the sensor stopped delivering long ago. One variable for both
+// meanings is exactly how "switch it off" once failed to remove the entities
+// of a sensor that had already left.
+static int sensorLived = 0;
+// what the sensor measured on the previous pass (-1 = nothing seen yet). Only
+// the log line and the "it is back" publish: an unplugged sensor is the first
+// thing to look for when HA shows "unavailable"
+static int sensorSeen = -1;
+// the values last sent, x10: a quantity goes out when it changes at the
+// resolution HA displays (0.1), and once per heartbeat
+static int16_t senSent[3] = {INT16_MIN, INT16_MIN, INT16_MIN};
+
+// Publish what the sensor measures. A quantity is skipped when HA holds no
+// entity for it (the switch is off, the chip cannot measure it) or when
+// nothing measures it right now (the sensor is gone but its entities kept).
+static void publishSensorState(bool force) {
+  const int seen = sensorClass();
+  const float vals[3] = {sensorTemp(), sensorHum(), sensorPres()};
+  for (int i = 0; i < 3; i++) {
+    const SensorQuant &q = SENSORS[i];
+    if (isnan(vals[i])) continue;
+    if (sensorLived < q.minClass || seen < q.minClass) continue;  // no live entity to feed
+    int16_t now = (int16_t)lroundf(vals[i] * 10.0f);
+    if (!force && now == senSent[i]) continue;
+    senSent[i] = now;
+    client.publish(tSenState(q.what).c_str(), 0, true, String(vals[i], 1).c_str());
+  }
+}
+
+// Make the discovery topics say exactly `cls`: every quantity the chip can
+// measure is announced, the rest is RETRACTED — an empty retained payload on
+// a config topic removes the entity from HA.
+static void publishSensorDiscovery(int cls) {
+  for (const SensorQuant &q : SENSORS) {
+    String topic = tSenDiscovery(q.what);
+    if (cls < q.minClass) {
+      // NB: the const char* overload of espMqttClient::publish() does
+      // strlen(payload) — a nullptr there is a crash on the device. An empty
+      // payload goes through the (const uint8_t*, size_t) overload.
+      client.publish(topic.c_str(), 0, true, (const uint8_t *)"", 0);
+      continue;
+    }
+    JsonDocument d;
+    d["uniq_id"] = base() + "_" + q.what;
+    d["name"] = q.name;
+    d["state_topic"] = tSenState(q.what);
+    d["unit_of_measurement"] = q.unit;
+    d["device_class"] = q.devClass;
+    d["state_class"] = "measurement";  // long-term statistics: min / mean / max
+    d["suggested_display_precision"] = 1;
+    d["expire_after"] = SENSOR_EXPIRE_S;
+    d["availability_topic"] = tAvail();
+    addDevice(d);
+    String out;
+    serializeJson(d, out);
+    client.publish(topic.c_str(), 0, true, out.c_str());
+  }
+}
+
+// Bring HA to hold exactly `want` (a sensor class, 0 = no sensor entities):
+// announce it, retract the rest and send the values at once. Nothing is sent
+// when HA already holds it — unless `force`: a fresh session knows nothing
+// about the retained messages the broker may still carry. Returns whether
+// anything went out. The callers decide what HA is to hold (mqttLoop).
+static bool syncSensorEntities(int want, bool force = false) {
+  if (!force && want == sensorLived) return false;
+  Serial.printf("[mqtt] sensor entities: %s -> %s\n", sensorClassName(sensorLived),
+                sensorClassName(want));
+  sensorLived = want;
+  publishSensorDiscovery(want);
+  publishSensorState(true);
+  return true;
+}
+
 static void publishDiscovery() {
   // The publish ORDER in this function is deliberate: HA registers
   // entities in the order the discovery messages arrive and lists them
   // that way on the device page / in the auto Entities card — MQTT
   // discovery has no other display-order knob. Panel order: addon power
   // FIRST (without the rail the backlight and every knob below it are
-  // dead), then light, random color, effect select, prev, next, speed.
+  // dead), then light, random color, effect select, prev, next, speed —
+  // and last what the sensor can measure (temperature, humidity, pressure).
   // Registry order is sticky: a device that already exists in HA keeps
   // its old order until it is deleted there and the MQTT integration
   // is reloaded.
@@ -251,18 +375,58 @@ static void publishDiscovery() {
   String spOut;
   serializeJson(sp, spOut);
   client.publish(tNumberDiscovery().c_str(), 0, true, spOut.c_str());
+
+  // (re)connect: a fresh session knows nothing about the retained messages
+  // the broker may still carry — the sensor entities are said again in full:
+  // what is to be announced now is announced, the rest removed (what the
+  // sensor can no longer measure, and what the forwarding switch turned off)
+  syncSensorEntities(fwdSensorClass(), true);
+  sensorSeen = sensorClass();
 }
 
 // ---- inbound commands (HA light JSON schema) ----
 // Runs on loopTask inside client.loop(): mutating settings here is as safe
 // as doing it from an HTTP handler.
+
+// ---- deferred settings save ----
+// A slider in HA fires a dozen payloads a second: an NVS write per step is
+// needless flash wear for a value that is still changing. Continuous values
+// (speed, brightness, color) only SCHEDULE a save — the write lands once the
+// value has been quiet for SAVE_QUIET_MS. Discrete commands (the switches,
+// the light state, the effect select) still save at once: one write per
+// click is what the click is worth.
+#define SAVE_QUIET_MS 2000
+static uint32_t saveAt = 0;  // when the deferred write is due (0 = nothing pending)
+
+static void saveSoon() {
+  uint32_t d = millis() + SAVE_QUIET_MS;
+  saveAt = d ? d : 1;  // 0 means "idle" (sensor.cpp deadline style)
+}
+
+void mqttFlushSave() {  // every graceful restart path calls this
+  if (!saveAt) return;
+  saveAt = 0;
+  settings.save();
+}
+
+void mqttCancelSave() {  // a factory reset: the old settings must not come back
+  saveAt = 0;
+}
+
+static void saveIfDue() {
+  if (saveAt && (int32_t)(millis() - saveAt) >= 0) mqttFlushSave();
+}
+
 static void onMessage(const espMqttClientTypes::MessageProperties &,
                       const char *topic, const uint8_t *payload, size_t len,
                       size_t index, size_t total) {
-  // commands are tiny; if one ever arrives chunked, just wait for the last
-  // chunk and parse the payload we have (index==0..total) — practically it
-  // always arrives as a single frame
-  if (index + len < total) return;
+  // A payload larger than the client's RX buffer (EMC_RX_BUFFER_SIZE, 1440
+  // bytes) arrives in SEVERAL callbacks, each with its own piece: `index` is
+  // the offset of this piece. Nothing here reassembles, so only a message
+  // that came whole is parsed — a fragment of a big message is dropped, not
+  // half-understood. Commands are < 100 bytes and always fit. (The old test,
+  // `index + len < total`, let the LAST piece through and parsed that alone.)
+  if (index != 0 || len != total) return;
 
   bool isLight = (strcmp(topic, tCmd().c_str()) == 0);
   bool isAddon = (strcmp(topic, tAddCmd().c_str()) == 0);
@@ -305,7 +469,7 @@ static void onMessage(const espMqttClientTypes::MessageProperties &,
     uint8_t s = (uint8_t)constrain((int)v, 0, 100);
     if (s != settings.speed) {
       settings.speed = s;
-      settings.save();
+      saveSoon();  // a slider still moving: one write when it stops
     }
     publishSpeedState();
     return;
@@ -351,9 +515,12 @@ static void onMessage(const espMqttClientTypes::MessageProperties &,
   JsonDocument d;
   if (deserializeJson(d, payload, len)) return;
 
-  bool dirty = false;
+  bool dirty = false, continuous = false;
   if (d["state"].is<const char *>()) {
-    bool on = (strcmp(d["state"].as<const char *>(), "ON") == 0);
+    // HA light command schema: ON, OFF — and TOGGLE on the command topic
+    // (it used to read as OFF: anything that was not "ON" was)
+    const char *s = d["state"].as<const char *>();
+    bool on = (strcmp(s, "TOGGLE") == 0) ? !settings.animOn : (strcmp(s, "ON") == 0);
     if (on != settings.animOn) {
       settings.animOn = on;
       dirty = true;
@@ -364,7 +531,7 @@ static void onMessage(const espMqttClientTypes::MessageProperties &,
     uint8_t b = (uint8_t)constrain((int)d["brightness"], 0, 255);
     if (b != settings.brightness) {
       settings.brightness = b;
-      dirty = true;
+      dirty = continuous = true;
     }
   }
   if (d["effect"].is<const char *>())
@@ -380,12 +547,16 @@ static void onMessage(const espMqttClientTypes::MessageProperties &,
       settings.colR = r;
       settings.colG = g;
       settings.colB = b;
-      dirty = true;
+      dirty = continuous = true;
     }
   }
   if (!dirty) return;
-  settings.save();       // deduped: an identical config never touches NVS
-  publishState();        // answer immediately; optimistic=false in discovery
+  if (continuous)
+    saveSoon();      // a slider or a color wheel is still moving
+  else
+    settings.save(); // deduped: an identical config never touches NVS
+  publishState();        // answer at once: discovery sets no optimistic mode, so
+                        // HA shows nothing until this state arrives
   publishEffectState();  // keep the select roller in sync too
 }
 
@@ -465,6 +636,8 @@ static uint32_t lastCheckMs = 0;
 static uint32_t lastBeatMs = 0;
 
 void mqttLoop() {
+  // whatever the radio is doing, a scheduled save is not its business
+  saveIfDue();
   // portal / disabled / OTA flash in progress: keep hands off the radio.
   // Update.h is not thread safe and the OTA task owns the flash meanwhile.
   if (!settings.mqttEnable || netIsPortal() || Update.isRunning()) {
@@ -525,6 +698,34 @@ void mqttLoop() {
 
   client.loop();
 
+  // The sensor is hot-pluggable (probed every 3 s, read every 2 s), and the
+  // forwarding switch can be flipped at any moment: both are polled HERE,
+  // like the drift detector below — whatever changed them (web UI, a config
+  // load, the chip itself), this is the one place that turns the new state
+  // into announce/retract packets.
+  const int seen = sensorClass();
+  const bool news = seen != sensorSeen;  // it appeared, left, or the chip changed
+  if (news) {
+    Serial.printf("[mqtt] sensor: %s -> %s\n", sensorClassName(sensorSeen), sensorClassName(seen));
+    sensorSeen = seen;
+  }
+  // What HA is to hold: what can be announced now (fwdSensorClass — nothing
+  // while the forwarding switch is off) — with ONE exception. The sensor
+  // merely going away does NOT delete its entities: they are kept and only
+  // stop being updated (HA shows them unavailable after expire_after). A
+  // flaky contact must not delete and re-create entities over and over —
+  // with their history and their customisations. Everything else — the
+  // sensor appearing, the chip changing, the switch flipping either way —
+  // is a full sync: what cannot be measured now is retracted, an entity
+  // switched off on purpose included.
+  const int can = fwdSensorClass();
+  const int want = (can == 0 && settings.mqttSensor) ? sensorLived : can;
+  const bool synced = syncSensorEntities(want);
+  // a sensor that came back is told about at once even when its entities
+  // were kept (so nothing was synced): HA must not wait for the next
+  // heartbeat to lift "unavailable" on a value that has not even changed
+  publishSensorState(!synced && news && seen > 0);
+
   uint32_t now = millis();
   if (now - lastCheckMs < 1000) return;
   lastCheckMs = now;
@@ -562,6 +763,7 @@ void mqttLoop() {
     publishEffectState();
     publishSpeedState();
     publishRndState();
+    publishSensorState(true);  // keeps expire_after from firing on a steady value
   }
 }
 
